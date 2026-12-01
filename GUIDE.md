@@ -256,6 +256,26 @@ lst.stop()                                # 停止 / stop
 
 **跨分片读取 / Cross-shard reads**：会话消息表 `Msg_<md5>` 横跨多个 `message_*.db` 分片，`get_messages` / `get_new_messages` 已合并全部分片并按 `sort_seq` 排序，增量监听无重放。注意 `local_id` 跨分片不唯一，精确取单条时给 `get_message_row(user, local_id, local_type=类型码)`。
 
+### 4.1.1 定时增量入库 / Scheduled database sync
+
+采集程序通过 `WeChatDB` 读取本地消息，将指定会话写入独立的 SQLite 数据库。会话参数使用 `username`，可通过 `python -m wechatauto sessions --json` 查找。安装项目依赖后，在仓库根目录用 PowerShell 执行一轮：
+
+```powershell
+.\.venv\Scripts\python.exe -m wechatauto.sync --chat filehelper
+```
+
+注册计划任务后，当前 Windows 用户登录期间每分钟通过 `pythonw.exe` 后台执行一次，结果写入同步日志。脚本会固定当前检测到的微信账号，也可用 `-Account` 指定账号目录名。
+
+```powershell
+.\tools\register_message_sync.ps1 -Chat filehelper
+Get-ScheduledTaskInfo -TaskName WeChatAutoMessageSync
+```
+
+- 默认为启用时建立水位，只采集之后的增量。首次需要历史补采时，可以在首次执行前指定 `--backfill-days 7`，或注册时传 `-BackfillDays 7`。已建立的水位会继续沿用。
+- 使用 `-Chat filehelper,wxid_example,123456@chatroom -Replace` 可修改任务范围，请把示例 ID 换成真实值。命令行手动运行时，可重复传 `--chat`。暂停或恢复任务可用 `Disable-ScheduledTask` 或 `Enable-ScheduledTask`。
+- 数据库默认在 `%LOCALAPPDATA%\wechatauto_sync\messages.sqlite3`，任务日志为同目录下的 `sync.log`。注册时可用 `-Database` 和 `-LogFile` 改路径。数据库包含消息正文，应按本地聊天数据管理。
+- `wechat_messages` 保存正文和消息元数据。`wechat_sync_state` 保存每个账号和会话的进度。二者按批次提交，失败的批次在后续执行时重读。分片中的重复序号通过复合游标分页，重复读取通过唯一键去重。默认补扫最近 10 分钟内的消息。更久才落盘的历史可能需要另做回补。附件文件仍由媒体导出流程处理。
+
 ### 4.2 防撤回监听 / Anti-recall listener（`RecallGuard`）
 
 ```python

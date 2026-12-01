@@ -1780,9 +1780,10 @@ class WeChatDB:
                 except OSError:
                     pass
         if removed:
-            sys.stderr.write("[wechatauto] 已清 %d 个缓存文件等待重建\n" % removed)
+            print("[wechatauto] 已清 %d 个缓存文件等待重建" % removed, file=sys.stderr)
 
-    def _msg_conns(self, user: str, _retry: bool = True) -> List[Tuple[sqlite3.Connection, str]]:
+    def _msg_conns(self, user: str, _retry: bool = True,
+                   require_shards: bool = False) -> List[Tuple[sqlite3.Connection, str]]:
         """打开消息库并定位用户消息表（调用方负责 close 连接）。
 
         返回该会话**全部分片**的 (conn, table)。同一 Msg_<md5> 表可能分布在
@@ -1791,15 +1792,19 @@ class WeChatDB:
         """
         conns = []
         try:
-            conns = [self._open(rel) for rel in self._message_dbs()]
+            shards = self._message_dbs()
+            if require_shards and not shards:
+                raise RuntimeError("未找到微信消息分片")
+            for rel in shards:
+                conns.append(self._open(rel))
             found = self._find_msg_tables(user, conns)
         except sqlite3.DatabaseError as exc:
             for c in conns:
                 c.close()
             if _retry and _is_malformed(exc):
-                sys.stderr.write("[wechatauto] 消息库损坏(%s)，清缓存重建并重试\n" % exc)
+                print("[wechatauto] 消息库损坏(%s)，清缓存重建并重试" % exc, file=sys.stderr)
                 self._invalidate_cache()
-                return self._msg_conns(user, _retry=False)
+                return self._msg_conns(user, _retry=False, require_shards=require_shards)
             raise
         except Exception:
             for c in conns:
@@ -1816,7 +1821,7 @@ class WeChatDB:
                 c.close()
         return found
 
-    def _run_msg_query(self, user: str, build):
+    def _run_msg_query(self, user: str, build, *, require_shards: bool = False):
         """对消息库执行只读查询；查询到库损坏时清缓存重建并重试一次。
 
         build(tables) -> rows，其中 tables 为 List[(conn, table)]，覆盖该
@@ -1826,7 +1831,8 @@ class WeChatDB:
         找不到该会话返回 None。
         """
         for attempt in (0, 1):
-            found = self._msg_conns(user)
+            found = (self._msg_conns(user, require_shards=True)
+                     if require_shards else self._msg_conns(user))
             if not found:
                 return None
             try:
@@ -1834,9 +1840,7 @@ class WeChatDB:
             except sqlite3.DatabaseError as exc:
                 if attempt or not _is_malformed(exc):
                     raise
-                sys.stderr.write(
-                    "[wechatauto] 查询到库损坏(%s)，清缓存重建并重试\n" % exc
-                )
+                print("[wechatauto] 查询到库损坏(%s)，清缓存重建并重试" % exc, file=sys.stderr)
                 self._invalidate_cache()
             finally:
                 closed = set()
@@ -1934,7 +1938,8 @@ class WeChatDB:
                 conn.close()
         return ""
 
-    def _shard_rows(self, tables, sql_ext, params=(), order_ext="", per_shard_limit=None):
+    def _shard_rows(self, tables, sql_ext, params=(), order_ext="", per_shard_limit=None,
+                    *, strict=False):
         """跨分片执行统一 SELECT，返回合并后的 sqlite3.Row 列表（调用方后续排序）。
 
         tables: _run_msg_query 传入的 [(conn, table), ...]。
@@ -1958,6 +1963,8 @@ class WeChatDB:
         rows = []
         for conn, table in tables:
             shard = self._shard_label(conn)
+            if strict and not shard:
+                raise sqlite3.OperationalError("无法识别消息分片")
             try:
                 rows += conn.execute(
                     "SELECT local_id, local_type, real_sender_id, create_time, "
@@ -1969,7 +1976,7 @@ class WeChatDB:
             except sqlite3.DatabaseError as exc:
                 # 库损坏不能当成「这个分片没有消息」：交给 _run_msg_query
                 # 清缓存重建重试，否则读出来的会话永远少一截还看着像正常。
-                if _is_malformed(exc):
+                if strict or _is_malformed(exc):
                     raise
                 self._warn_once(("shard", shard, type(exc).__name__),
                                 "分片 %s 读取失败(%s: %s)，本轮结果不含该分片",
@@ -2277,6 +2284,47 @@ class WeChatDB:
             return []
         rows.sort(key=lambda r: r["sort_seq"])
         return [self._msg_row_to_dict(r, maps) for r in rows[:want]]
+
+    def get_sync_messages(self, user: str, *, after=None, through=None,
+                          since_time=None, limit: int = 200, newest: bool = False) -> List[dict]:
+        """按 (sort_seq, shard, local_id) 读取完整批次，任一分片失败时抛错。"""
+        if limit <= 0:
+            raise ValueError("limit 必须大于零")
+
+        def query(tables):
+            rows = []
+            order = "ORDER BY sort_seq DESC, local_id DESC" if newest else self._MSG_ORDER_ASC
+            for conn, table in tables:
+                shard = self._shard_label(conn)
+                conditions = ["sort_seq IS NOT NULL"]
+                params = []
+                if after is not None:
+                    seq, label, local_id = after
+                    tie = "1" if shard > label else "0" if shard < label else "local_id > ?"
+                    conditions.append(f"(sort_seq > ? OR (sort_seq = ? AND {tie}))")
+                    params.extend((seq, seq))
+                    if shard == label:
+                        params.append(local_id)
+                if through is not None:
+                    seq, label, local_id = through
+                    tie = "1" if shard < label else "0" if shard > label else "local_id <= ?"
+                    conditions.append(f"(sort_seq < ? OR (sort_seq = ? AND {tie}))")
+                    params.extend((seq, seq))
+                    if shard == label:
+                        params.append(local_id)
+                if since_time is not None:
+                    conditions.append("create_time >= ?")
+                    params.append(since_time)
+                rows.extend(self._shard_rows([(conn, table)], "WHERE " + " AND ".join(conditions),
+                                             params, order, limit, strict=True))
+            rows.sort(key=lambda r: (r["sort_seq"], r["shard"], r["local_id"]), reverse=newest)
+            return rows[:limit], self._shard_maps(tables)
+
+        got = self._run_msg_query(user, query, require_shards=True)
+        if got is None:
+            return []
+        rows, maps = got
+        return [self._msg_row_to_dict(row, maps) for row in rows]
 
     def _msg_row_to_dict(self, r, maps: Optional[Dict[str, Dict[int, str]]] = None) -> dict:
         content = r["message_content"]
