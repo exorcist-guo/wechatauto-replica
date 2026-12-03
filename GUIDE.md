@@ -276,6 +276,16 @@ Get-ScheduledTaskInfo -TaskName WeChatAutoMessageSync
 - 数据库默认在 `%LOCALAPPDATA%\wechatauto_sync\messages.sqlite3`，任务日志为同目录下的 `sync.log`。注册时可用 `-Database` 和 `-LogFile` 改路径。数据库包含消息正文，应按本地聊天数据管理。
 - `wechat_messages` 保存正文和消息元数据。`wechat_sync_state` 保存每个账号和会话的进度。二者按批次提交，失败的批次在后续执行时重读。分片中的重复序号通过复合游标分页，重复读取通过唯一键去重。默认补扫最近 10 分钟内的消息。更久才落盘的历史可能需要另做回补。附件文件仍由媒体导出流程处理。
 
+### 4.1.2 在浏览器查看采集记录
+
+在仓库根目录启动只读查看器：
+
+```powershell
+.\.venv\Scripts\python.exe -m wechatauto.viewer
+```
+
+用本机浏览器打开 `http://127.0.0.1:8765/`。左侧可搜索并选择已配置或已有采集记录的会话，右侧可按正文、发送者或消息日期筛选并加载较早记录。点「刷新数据」可读取同步任务最新写入的消息。查看器只监听本机地址，直接读取同步 SQLite 库。若更改过采集库路径，可用 `--database` 指定文件，端口可通过 `--port` 更改。
+
 ### 4.2 防撤回监听 / Anti-recall listener（`RecallGuard`）
 
 ```python

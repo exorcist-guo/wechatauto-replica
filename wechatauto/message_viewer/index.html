@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>微信消息档案</title>
+  <link rel="stylesheet" href="/viewer.css">
+  <script src="/viewer.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-icon" aria-hidden="true"><i></i></span>
+      <div><strong>微信消息档案</strong><span>本地采集库</span></div>
+    </div>
+    <div class="top-actions">
+      <span id="database-status" class="database-status" role="status" data-state="loading">连接中</span>
+      <button id="refresh" class="refresh" type="button">刷新数据</button>
+    </div>
+  </header>
+  <div class="workspace">
+    <aside class="sidebar" aria-label="会话">
+      <div class="sidebar-title"><h2>会话</h2><span id="chat-count" class="count">0</span></div>
+      <label class="search-box"><span aria-hidden="true" class="search-icon"></span>
+        <input type="search" id="chat-search" placeholder="查找会话" aria-label="查找会话" autocomplete="off">
+      </label>
+      <ul id="chat-list" class="chat-list"></ul>
+      <div class="sidebar-foot"><span>数据来源</span><strong>SQLite · 只读</strong></div>
+    </aside>
+    <main class="main">
+      <div class="main-head">
+        <div class="main-heading">
+          <h1 id="chat-name">聊天记录</h1>
+          <p id="chat-meta">请选择会话</p>
+        </div>
+        <span id="message-count" class="total" hidden></span>
+      </div>
+      <form id="filters" class="filters" role="search" aria-label="筛选消息">
+        <label class="field keyword">关键词
+          <span class="search-box"><span aria-hidden="true" class="search-icon"></span>
+            <input name="q" type="search" placeholder="搜索正文或发送者" maxlength="200" autocomplete="off">
+          </span>
+        </label>
+        <label class="field">起始日期<input type="date" name="start"></label>
+        <label class="field">结束日期<input type="date" name="end"></label>
+        <div class="filter-actions">
+          <button class="primary" type="submit">筛选</button>
+          <button class="reset" id="reset" type="button">清除</button>
+        </div>
+      </form>
+      <section class="records" aria-labelledby="records-heading">
+        <div class="records-head"><h2 id="records-heading">消息记录</h2><span>最新在前</span></div>
+        <p id="notice" class="notice" role="status">正在读取消息…</p>
+        <ol id="message-list" class="message-list"></ol>
+        <div id="more-area" class="more" hidden><button id="load-more" type="button">加载较早消息</button></div>
+      </section>
+    </main>
+  </div>
+  <template id="message-template">
+    <li class="message">
+      <span class="avatar message-avatar" aria-hidden="true"></span>
+      <div class="message-body">
+        <div class="message-meta"><strong></strong><span class="message-type"></span><time></time></div>
+        <p class="message-content"></p>
+      </div>
+    </li>
+  </template>
+</body>
+</html>
