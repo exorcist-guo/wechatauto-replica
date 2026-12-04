@@ -18,8 +18,9 @@ from .db import WeChatDB
 LOG = logging.getLogger(__name__)
 DB_NAME = "messages.sqlite3"
 
-SCHEMA = """
+MESSAGE_TABLE = """
 CREATE TABLE IF NOT EXISTS wechat_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     account TEXT NOT NULL,
     chat_username TEXT NOT NULL,
     shard TEXT NOT NULL,
@@ -30,10 +31,14 @@ CREATE TABLE IF NOT EXISTS wechat_messages (
     create_time INTEGER NOT NULL,
     content TEXT NOT NULL,
     synced_at INTEGER NOT NULL,
-    PRIMARY KEY (account, chat_username, shard, local_id)
+    UNIQUE (account, chat_username, shard, local_id)
 );
+"""
+MESSAGE_ORDER_INDEX = """
 CREATE INDEX IF NOT EXISTS wechat_messages_chat_order
     ON wechat_messages (account, chat_username, sort_seq, shard, local_id);
+"""
+SCHEMA = MESSAGE_TABLE + MESSAGE_ORDER_INDEX + """
 CREATE TABLE IF NOT EXISTS wechat_sync_state (
     account TEXT NOT NULL,
     chat_username TEXT NOT NULL,
@@ -41,7 +46,95 @@ CREATE TABLE IF NOT EXISTS wechat_sync_state (
     last_success_at INTEGER NOT NULL,
     PRIMARY KEY (account, chat_username)
 );
+CREATE TABLE IF NOT EXISTS wechat_chat_names (
+    account TEXT NOT NULL,
+    chat_username TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    PRIMARY KEY (account, chat_username)
+);
+CREATE TABLE IF NOT EXISTS wechat_sender_names (
+    account TEXT NOT NULL,
+    sender_username TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    PRIMARY KEY (account, sender_username)
+);
 """
+
+
+def message_id_column(conn):
+    """兼容旧库的隐式行号和新库的持久消息 ID。"""
+    columns = conn.execute("PRAGMA table_info(wechat_messages)")
+    return "id" if any(column[1] == "id" for column in columns) else "rowid"
+
+
+def prepare_database(conn):
+    """初始化采集库，并将旧消息的行号保留为持久 ID。"""
+    conn.executescript(SCHEMA)
+    if message_id_column(conn) == "id":
+        return
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if message_id_column(conn) == "id":
+            return
+        conn.execute("ALTER TABLE wechat_messages RENAME TO wechat_messages_legacy")
+        conn.execute(MESSAGE_TABLE)
+        conn.execute("""
+            INSERT INTO wechat_messages (
+                id, account, chat_username, shard, local_id, sort_seq, sender_username,
+                message_type, create_time, content, synced_at
+            )
+            SELECT rowid, account, chat_username, shard, local_id, sort_seq, sender_username,
+                   message_type, create_time, content, synced_at
+            FROM wechat_messages_legacy
+        """)
+        conn.execute("DROP TABLE wechat_messages_legacy")
+        conn.execute(MESSAGE_ORDER_INDEX)
+
+
+def sync_group_names(conn, source, chats):
+    """将采集会话的群名保存到查看器使用的数据库。"""
+    names = []
+    for chat in chats:
+        if chat.endswith("@chatroom"):
+            name = source.group_id_to_name(chat)
+            if name and name != chat:
+                names.append((source.account, chat, name))
+    if not names:
+        return
+    with conn:
+        conn.executemany("""
+            INSERT INTO wechat_chat_names (account, chat_username, display_name)
+            VALUES (?, ?, ?)
+            ON CONFLICT (account, chat_username) DO UPDATE SET
+                display_name=excluded.display_name
+            WHERE wechat_chat_names.display_name <> excluded.display_name
+        """, names)
+
+
+def sync_sender_names(conn, source):
+    """补全已采集消息的发送者备注或昵称。"""
+    senders = conn.execute("""
+        SELECT DISTINCT sender_username FROM wechat_messages
+        WHERE account = ? AND sender_username <> ''
+    """, (source.account,)).fetchall()
+    if not senders:
+        return
+    nicknames = source.nickname_map()
+    names = [
+        (source.account, sender, name)
+        for (sender,) in senders
+        if (name := nicknames.get(sender)) and name != sender
+    ]
+    if not names:
+        return
+    with conn:
+        conn.executemany("""
+            INSERT INTO wechat_sender_names (account, sender_username, display_name)
+            VALUES (?, ?, ?)
+            ON CONFLICT (account, sender_username) DO UPDATE SET
+                display_name=excluded.display_name
+            WHERE wechat_sender_names.display_name <> excluded.display_name
+        """, names)
 
 
 def cursor(row):
@@ -224,17 +317,26 @@ def main(argv=None):
 
         with closing(sqlite3.connect(path, timeout=10)) as conn:
             conn.execute("PRAGMA journal_mode=WAL")
-            conn.executescript(SCHEMA)
+            prepare_database(conn)
+            try:
+                sync_group_names(conn, source, chats)
+            except (sqlite3.Error, RuntimeError, OSError, ValueError):
+                LOG.warning("本轮未能更新群名，继续同步消息")
             last_success = dict(conn.execute(
                 "SELECT chat_username, last_success_at FROM wechat_sync_state WHERE account=?",
                 (source.account,),
             ))
             chats.sort(key=lambda chat: last_success.get(chat, 0))
-            return sync_round(
+            result = sync_round(
                 conn, source, chats, budget=args.budget, batch=args.batch_size,
                 backfill_days=args.backfill_days, repair_seconds=args.repair_seconds,
                 repair_interval=args.repair_interval,
             )
+            try:
+                sync_sender_names(conn, source)
+            except (sqlite3.Error, RuntimeError, OSError, ValueError):
+                LOG.warning("本轮未能更新发送者名称")
+            return result
     except (sqlite3.Error, RuntimeError, OSError, ValueError) as exc:
         if handler is None:
             parser.exit(1, f"{exc}\n")

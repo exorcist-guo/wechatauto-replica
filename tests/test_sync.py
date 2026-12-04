@@ -8,7 +8,10 @@ import tempfile
 import unittest
 
 from wechatauto.db import WeChatDB
-from wechatauto.sync import SCHEMA, sync_batch
+from wechatauto.sync import (
+    MESSAGE_TABLE, SCHEMA, prepare_database, sync_batch, sync_group_names, sync_sender_names,
+)
+from wechatauto.viewer import dashboard, messages
 
 
 class SyncTests(unittest.TestCase):
@@ -117,3 +120,120 @@ class SyncTests(unittest.TestCase):
             self.run_batch()
         self.assertEqual(self.messages(), [])
         self.assertEqual(self.state(), state)
+
+    def test_viewer_group_name_with_legacy_database_and_renamed_group(self):
+        chat = "test@chatroom"
+        self.dest.execute("DROP TABLE wechat_chat_names")
+        self.dest.execute(
+            "INSERT INTO wechat_sync_state VALUES (?, ?, '{}', 1)",
+            (self.source.account, chat),
+        )
+        self.dest.row_factory = sqlite3.Row
+        self.assertIsNone(dashboard(self.dest)["chats"][0]["display_name"])
+
+        self.dest.executescript(SCHEMA)
+        self.source.group_id_to_name = {chat: "第一个群"}.get
+        sync_group_names(self.dest, self.source, [chat, self.chat])
+        self.assertEqual(dashboard(self.dest)["chats"][0]["display_name"], "第一个群")
+
+        self.source.group_id_to_name = {chat: "改名后的群"}.get
+        sync_group_names(self.dest, self.source, [chat])
+        self.source.group_id_to_name = lambda username: username
+        sync_group_names(self.dest, self.source, [chat])
+        self.assertEqual(dashboard(self.dest)["chats"][0]["display_name"], "改名后的群")
+
+    def test_viewer_sender_names_and_unique_database_ids(self):
+        self.run_batch()
+        self.append(0, 7, 1, 100_001)
+        self.append(1, 7, 2, 100_002)
+        self.run_batch()
+        self.dest.row_factory = sqlite3.Row
+        params = {"account": self.source.account, "chat": self.chat}
+
+        self.dest.execute("DROP TABLE wechat_sender_names")
+        legacy = messages(self.dest, {**params, "q": "wxid_test"})["messages"]
+        self.assertEqual(len(legacy), 2)
+        self.assertIsNone(legacy[0]["sender_name"])
+        self.assertEqual({row["id"] for row in legacy}, {"1", "2"})
+
+        self.dest.executescript(SCHEMA)
+        self.dest.execute("INSERT INTO wechat_sender_names VALUES ('other', 'wxid_test', '其他账号备注')")
+        self.assertIsNone(messages(self.dest, params)["messages"][0]["sender_name"])
+        self.source.nickname_map = lambda: {"wxid_test": "群成员昵称"}
+        sync_sender_names(self.dest, self.source)
+        named = messages(self.dest, {**params, "q": "群成员昵称"})["messages"]
+        self.assertEqual([row["sender_name"] for row in named], ["群成员昵称"] * 2)
+        self.assertEqual([row["local_id"] for row in named], [7, 7])
+
+    def test_migration_preserves_message_ids_and_data(self):
+        legacy_table = MESSAGE_TABLE.replace(
+            "    id INTEGER PRIMARY KEY AUTOINCREMENT,\n", ""
+        ).replace("UNIQUE (", "PRIMARY KEY (")
+        self.dest.execute("DROP TABLE wechat_messages")
+        self.dest.execute(legacy_table)
+        self.dest.execute("""
+            INSERT INTO wechat_messages VALUES
+            ('account', 'filehelper', 'message_0.db', 7, 1, 'wxid_test', '文本', 1, '旧消息', 1)
+        """)
+        self.dest.execute("UPDATE wechat_messages SET rowid = 45")
+        params = {"account": "account", "chat": self.chat}
+        self.dest.row_factory = sqlite3.Row
+        before = messages(self.dest, params)
+        self.assertEqual(before["messages"][0]["id"], "45")
+
+        prepare_database(self.dest)
+        prepare_database(self.dest)
+        self.assertEqual(messages(self.dest, params), before)
+        self.dest.execute("DELETE FROM wechat_messages WHERE id = 45")
+        self.dest.execute("""
+            INSERT INTO wechat_messages (
+                account, chat_username, shard, local_id, sort_seq, sender_username,
+                message_type, create_time, content, synced_at
+            ) VALUES ('account', 'filehelper', 'message_1.db', 7, 2, 'wxid_test', '文本', 2, '新消息', 2)
+        """)
+        self.assertEqual(messages(self.dest, params)["messages"][0]["id"], "46")
+
+    def test_viewer_renders_group_invitation_system_template(self):
+        content = """<?xml version="1.0"?>
+        <sysmsg type="sysmsgtemplate"><sysmsgtemplate>
+          <content_template type="tmpl_type_profile">
+            <template><![CDATA["$inviter$"邀请$invitees$加入了群聊，其他参与人：$others$]]></template>
+            <link_list>
+              <link name="inviter"><memberlist>
+                <member><nickname>邀请者</nickname></member>
+              </memberlist></link>
+              <link name="invitees"><memberlist>
+                <member><nickname>新成员甲</nickname></member>
+                <member><username>wxid_beta</username></member>
+              </memberlist></link>
+              <link name="others"><plain>原有成员</plain></link>
+            </link_list>
+          </content_template>
+        </sysmsgtemplate></sysmsg>"""
+        self.dest.executemany("""
+            INSERT INTO wechat_messages (
+                account, chat_username, shard, local_id, sort_seq, sender_username,
+                message_type, create_time, content, synced_at
+            ) VALUES ('account', 'test@chatroom', 'message_0.db', ?, ?, '', ?, 1, ?, 1)
+        """, [(1, 1, "系统消息", content), (2, 2, "文本", content)])
+        self.dest.row_factory = sqlite3.Row
+        items = messages(self.dest, {"account": "account", "chat": "test@chatroom"})["messages"]
+        self.assertEqual(items[0]["content"], content)
+        self.assertEqual(
+            items[1]["content"],
+            '"邀请者"邀请新成员甲、wxid_beta加入了群聊，其他参与人：原有成员',
+        )
+        self.assertEqual(self.dest.execute("SELECT content FROM wechat_messages WHERE id = 1").fetchone()[0], content)
+
+    def test_viewer_only_links_saved_image_messages(self):
+        self.dest.executemany("""
+            INSERT INTO wechat_messages (
+                account, chat_username, shard, local_id, sort_seq, sender_username,
+                message_type, create_time, content, synced_at
+            ) VALUES ('account', 'filehelper', 'message_0.db', ?, ?, '', ?, 1, '', 1)
+        """, [(1, 1, "图片"), (2, 2, "图片"), (3, 3, "文本")])
+        (self.root / "1.jpg").touch()
+        (self.root / "3.jpg").touch()
+        self.dest.row_factory = sqlite3.Row
+        items = messages(self.dest, {"account": "account", "chat": self.chat}, self.root)["messages"]
+        self.assertEqual([item.get("image_url") for item in items], [None, None, "/api/images/1"])

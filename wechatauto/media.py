@@ -2430,7 +2430,9 @@ class MediaDownloader:
         if not rows:
             return None
         row = self.db.get_message_row(user, local_id, local_type=FORWARD_TYPE, shard=shard) or rows[0]
-        text = self.db._friendly_content(row["content"], "文件")
+        text = row["content"]
+        if isinstance(text, bytes):
+            text = self.db._friendly_content(text, "文件")
         if not text or "<recorditem>" not in text:
             wxlog.warning("合并转发 %s/%s 解不出 recorditem（content %d 字符）"
                           % (user, local_id, len(row.get("content") or "")))

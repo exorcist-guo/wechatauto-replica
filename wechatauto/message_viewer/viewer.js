@@ -14,7 +14,8 @@ const dateTime = new Intl.DateTimeFormat("zh-CN", {
 
 const sameChat = (left, right) => left && right &&
   left.account === right.account && left.chat_username === right.chat_username;
-const displayName = (chat) => chat.chat_username === "filehelper" ? "文件传输助手" : chat.chat_username;
+const displayName = (chat) => chat.chat_username === "filehelper"
+  ? "文件传输助手" : chat.display_name || chat.chat_username;
 const formatDate = (seconds) => dateTime.format(new Date(seconds * 1000));
 
 function element(tag, className, text) {
@@ -78,25 +79,94 @@ function updateHeading() {
   total.textContent = chat ? "已采集 " + chat.message_count + " 条" : "";
 }
 
-async function getJson(url, signal) {
-  const response = await fetch(url, { signal });
+async function getJson(url, signal, method = "GET") {
+  const response = await fetch(url, { signal, method });
   const payload = await response.json();
   if (!response.ok) throw new Error(payload.error || "暂时无法读取数据");
   return payload;
+}
+
+function renderAttachments(container, msg) {
+  container.replaceChildren();
+  if (msg.image_url) {
+    const image = element("img", "message-image");
+    image.src = msg.image_url;
+    image.alt = "图片，本地 ID " + msg.id;
+    image.loading = "lazy";
+    container.append(image);
+    return;
+  }
+  for (const file of msg.attachments || []) {
+    const tag = { "audio/wav": "audio", "video/mp4": "video" }[file.mime];
+    if (tag && (msg.media_kind === "voice" || msg.media_kind === "video")) {
+      const player = element(tag, "message-player");
+      player.controls = true;
+      player.preload = "metadata";
+      player.src = file.url;
+      container.append(player);
+    }
+    const download = element("a", "message-download", "下载 " + file.name);
+    download.href = file.url;
+    download.download = file.name;
+    container.append(download);
+  }
+  if (msg.attachments?.length && msg.media_kind !== "forward") return;
+  const button = element("button", null, msg.media_kind === "forward" ? "保存转发附件" : "保存到本机");
+  button.type = "button";
+  const status = element("span", "attachment-status", "");
+  status.setAttribute("role", "status");
+  container.append(button, status);
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    status.textContent = "正在保存…";
+    try {
+      const result = await getJson("/api/media/" + msg.id, undefined, "POST");
+      Object.assign(msg, result);
+      renderAttachments(container, msg);
+      if (result.missing) {
+        container.querySelector(".attachment-status").textContent =
+          `${result.missing} 个附件尚无可用的本机缓存`;
+      }
+    } catch (error) {
+      status.textContent = error.message;
+      button.disabled = false;
+    }
+  });
 }
 
 function renderMessages(rows) {
   const result = document.createDocumentFragment();
   for (const msg of rows) {
     const item = byId("message-template").content.cloneNode(true);
-    const sender = msg.sender_username || "未知发送者";
+    const system = msg.message_type === "系统消息";
+    const sender = system ? "系统通知" : msg.sender_name || msg.sender_username || "未知发送者";
     item.querySelector(".avatar").textContent = Array.from(sender)[0];
     item.querySelector("strong").textContent = sender;
-    item.querySelector(".message-type").textContent = msg.message_type;
+    const type = item.querySelector(".message-type");
+    type.textContent = msg.label || msg.message_type;
+    type.hidden = system;
+    item.querySelector(".message-id").textContent = "本地 ID " + msg.id;
     const time = item.querySelector("time");
     time.textContent = formatDate(msg.create_time);
     time.dateTime = new Date(msg.create_time * 1000).toISOString();
-    item.querySelector(".message-content").textContent = msg.content || "[无正文]";
+    const content = item.querySelector(".message-content");
+    if (msg.media_kind !== "image" && (msg.content || !msg.media_kind)) {
+      content.append(element("p", "message-text", msg.content || "[无正文]"));
+    }
+    if (msg.description) content.append(element("p", "message-description", msg.description));
+    if (msg.quote) content.append(element("blockquote", "message-quote", msg.quote));
+    if (msg.link_url) {
+      const link = element("a", "message-download", "打开链接");
+      link.href = msg.link_url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      content.append(link);
+    }
+    if (msg.media_kind) {
+      const attachments = element("div", "message-attachments");
+      renderAttachments(attachments, msg);
+      content.append(attachments);
+    }
     result.append(item);
   }
   list.append(result);

@@ -49,8 +49,8 @@ h1, h2, p { margin: 0; }
 .chat-button:hover { background: #edf3eb; }
 .chat-button[aria-current="true"] { background: #e5efd9; border-color: #c6d9b7; }
 .chat-label { display: grid; gap: 4px; min-width: 0; }
-.chat-label strong, .chat-label small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.chat-label strong { font-size: .94rem; }
+.chat-label strong { font-size: .94rem; overflow-wrap: anywhere; }
+.chat-label small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-label small, .chat-total { font-size: .875rem; color: var(--muted); }
 .avatar { width: 38px; height: 38px; display: grid; place-items: center; color: #244239; background: #dbe9d6; border-radius: 11px; font-weight: 650; flex: none; }
 .sidebar-foot { margin-top: auto; border-top: 1px solid var(--border); padding: 17px 6px 0; display: grid; gap: 4px; color: var(--muted); font-size: .875rem; overflow-wrap: anywhere; }
@@ -84,8 +84,17 @@ h1 { font-size: clamp(1.6rem, 3vw, 2.2rem); line-height: 1.25; letter-spacing: -
 .message-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 7px 10px; font-size: .875rem; }
 .message-meta strong { overflow-wrap: anywhere; }
 .message-type { background: #edf2ec; color: #3e5547; border-radius: 5px; padding: 2px 6px; }
+.message-id { color: var(--muted); overflow-wrap: anywhere; }
 .message-meta time { margin-left: auto; color: var(--muted); }
 .message-content { color: #263531; white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 8px; line-height: 1.6; }
+.message-image { display: block; max-width: 100%; max-height: 480px; object-fit: contain; }
+.message-text, .message-description { margin: 0; }
+.message-description, .attachment-status { color: var(--muted); font-size: .875rem; }
+.message-quote { margin: 6px 0 0; padding: 0 10px; border-left: 2px solid var(--border); color: var(--muted); }
+.message-attachments { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.message-attachments:not(:first-child) { margin-top: 8px; }
+.message-player { display: block; max-width: 100%; max-height: 480px; }
+.message-download { color: #2d6147; }
 .notice { color: var(--muted); padding: 25px 19px; }
 .more { padding: 12px 19px; text-align: center; border-top: 1px solid var(--border); }
 @media (max-width: 1050px) {
