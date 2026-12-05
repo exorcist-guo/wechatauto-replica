@@ -286,6 +286,10 @@ Get-ScheduledTaskInfo -TaskName WeChatAutoMessageSync
 
 用本机浏览器打开 `http://127.0.0.1:8765/`。左侧可搜索并选择已配置或已有采集记录的会话，右侧可按正文、发送者或消息日期筛选并加载较早记录。点「刷新数据」可读取同步任务最新写入的消息。查看器只监听本机地址，直接读取同步 SQLite 库。若更改过采集库路径，可用 `--database` 指定文件，端口可通过 `--port` 更改。
 
+### 4.1.3 财务 Agent / Finance Agent
+
+[wechat-finance-agent](wechat-finance-agent/README.md) 是仓库内独立运行的财务消息处理子项目。它从本机采集库导入指定供应商的消息，保存带有消息证据的提取草稿。运行命令、配置模板和测试入口见子项目说明。
+
 ### 4.2 防撤回监听 / Anti-recall listener（`RecallGuard`）
 
 ```python

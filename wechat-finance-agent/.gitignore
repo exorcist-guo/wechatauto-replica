@@ -1,0 +1,7 @@
+__pycache__/
+.venv/
+.env*
+*.sqlite3
+*.sqlite3-*
+/config/suppliers.json
+
