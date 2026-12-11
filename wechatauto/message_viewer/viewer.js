@@ -142,6 +142,11 @@ function renderMessages(rows) {
     const sender = system ? "系统通知" : msg.sender_name || msg.sender_username || "未知发送者";
     item.querySelector(".avatar").textContent = Array.from(sender)[0];
     item.querySelector("strong").textContent = sender;
+    if (!system && msg.sender_username && msg.sender_username !== sender) {
+      const senderId = item.querySelector(".sender-id");
+      senderId.textContent = "微信 ID " + msg.sender_username;
+      senderId.hidden = false;
+    }
     const type = item.querySelector(".message-type");
     type.textContent = msg.label || msg.message_type;
     type.hidden = system;

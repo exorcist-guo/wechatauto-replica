@@ -2286,8 +2286,9 @@ class WeChatDB:
         return [self._msg_row_to_dict(r, maps) for r in rows[:want]]
 
     def get_sync_messages(self, user: str, *, after=None, through=None,
-                          since_time=None, limit: int = 200, newest: bool = False) -> List[dict]:
-        """按 (sort_seq, shard, local_id) 读取完整批次，任一分片失败时抛错。"""
+                          since_time=None, limit: int = 200, newest: bool = False,
+                          keys_only: bool = False) -> List[dict]:
+        """按稳定顺序读取一页；补扫可只取定位字段，跳过正文与发送者映射。"""
         if limit <= 0:
             raise ValueError("limit 必须大于零")
 
@@ -2315,16 +2316,53 @@ class WeChatDB:
                 if since_time is not None:
                     conditions.append("create_time >= ?")
                     params.append(since_time)
-                rows.extend(self._shard_rows([(conn, table)], "WHERE " + " AND ".join(conditions),
-                                             params, order, limit, strict=True))
+                where = "WHERE " + " AND ".join(conditions)
+                if keys_only:
+                    if not shard:
+                        raise sqlite3.OperationalError("无法识别消息分片")
+                    rows.extend(conn.execute(
+                        f"SELECT local_id, sort_seq, ? AS shard FROM {table} {where} {order} LIMIT ?",
+                        (shard, *params, limit),
+                    ))
+                else:
+                    rows.extend(self._shard_rows([(conn, table)], where, params, order, limit, strict=True))
             rows.sort(key=lambda r: (r["sort_seq"], r["shard"], r["local_id"]), reverse=newest)
-            return rows[:limit], self._shard_maps(tables)
+            return rows[:limit], self._shard_maps(tables) if rows and not keys_only else {}
 
         got = self._run_msg_query(user, query, require_shards=True)
         if got is None:
             return []
         rows, maps = got
+        if keys_only:
+            return [dict(row) for row in rows]
         return [self._msg_row_to_dict(row, maps) for row in rows]
+
+    def get_sync_messages_by_key(self, user, keys):
+        """按补扫查出的缺失键批量回读正文，保留跨分片顺序。"""
+        by_shard = {}
+        for shard, local_id in keys:
+            by_shard.setdefault(shard, []).append(local_id)
+
+        def query(tables):
+            found = {}
+            for conn, table in tables:
+                shard = self._shard_label(conn)
+                ids = by_shard.get(shard, [])
+                if not ids:
+                    continue
+                maps = self._shard_maps([(conn, table)])
+                for start in range(0, len(ids), 500):
+                    batch = ids[start:start + 500]
+                    placeholders = ",".join("?" for _ in batch)
+                    for row in self._shard_rows([(conn, table)], f"WHERE local_id IN ({placeholders})",
+                                                batch, strict=True):
+                        found[shard, row["local_id"]] = self._msg_row_to_dict(row, maps)
+            return found
+
+        found = self._run_msg_query(user, query, require_shards=True)
+        if not found or any(key not in found for key in keys):
+            raise RuntimeError("补扫期间分片发生变化，下轮重试")
+        return [found[key] for key in keys]
 
     def _msg_row_to_dict(self, r, maps: Optional[Dict[str, Dict[int, str]]] = None) -> dict:
         content = r["message_content"]

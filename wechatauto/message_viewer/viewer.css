@@ -84,7 +84,7 @@ h1 { font-size: clamp(1.6rem, 3vw, 2.2rem); line-height: 1.25; letter-spacing: -
 .message-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 7px 10px; font-size: .875rem; }
 .message-meta strong { overflow-wrap: anywhere; }
 .message-type { background: #edf2ec; color: #3e5547; border-radius: 5px; padding: 2px 6px; }
-.message-id { color: var(--muted); overflow-wrap: anywhere; }
+.message-id, .sender-id { color: var(--muted); overflow-wrap: anywhere; }
 .message-meta time { margin-left: auto; color: var(--muted); }
 .message-content { color: #263531; white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 8px; line-height: 1.6; }
 .message-image { display: block; max-width: 100%; max-height: 480px; object-fit: contain; }

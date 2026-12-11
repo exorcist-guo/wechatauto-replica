@@ -69,12 +69,15 @@ def prepare(source, remote, expected_scope, bundle):
 def push(source, host, expected_scope):
     ssh = [shutil.which('ssh.exe') or 'ssh', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
            '-o', 'ConnectTimeout=15', host, RECEIVER]
-    remote = json.loads(subprocess.check_output(ssh + ['probe'], timeout=60))
+    # pythonw 没有控制台，两个 SSH 子进程也要显式禁止创建控制台窗口。
+    flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    remote = json.loads(subprocess.check_output(ssh + ['probe'], timeout=60, creationflags=flags))
     with tempfile.TemporaryFile() as upload:
         with zipfile.ZipFile(upload, 'w', compression=zipfile.ZIP_DEFLATED) as bundle:
             prepare(source, remote, expected_scope, bundle)
         upload.seek(0)
-        result = subprocess.run(ssh + ['apply'], stdin=upload, stdout=subprocess.PIPE, check=True, timeout=600)
+        result = subprocess.run(ssh + ['apply'], stdin=upload, stdout=subprocess.PIPE, check=True,
+                                timeout=600, creationflags=flags)
         return json.loads(result.stdout)
 
 

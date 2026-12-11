@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from wechatauto.db import WeChatDB
 from wechatauto.sync import (
@@ -99,6 +100,28 @@ class SyncTests(unittest.TestCase):
         self.append(1, 2, 2, 100_001)
         self.assertEqual(self.run_batch(now=100_061, batch=10)[:2], (2, 1))
         self.assertEqual([row[2] for row in self.messages()], [2, 3])
+
+    def test_repair_skips_known_pages_and_reads_only_missing_bodies(self):
+        self.run_batch()
+        for i in (1, 2, 4, 5):
+            self.append(0, i, i, 100_001)
+        self.run_batch(batch=10)
+        self.append(1, 2, 3, 100_002)  # 与另一分片同号的迟到消息。
+        self.append(0, 6, 6, 100_003)  # 主批次与补扫范围重合。
+        with patch.object(self.source, "_msg_row_to_dict", wraps=self.source._msg_row_to_dict) as decode:
+            self.assertEqual(self.run_batch(now=100_061), (3, 1, True))
+            self.assertEqual(self.run_batch(now=100_062), (2, 1, True))
+            self.assertEqual(self.run_batch(now=100_063), (2, 0, True))
+            self.assertEqual(self.run_batch(now=100_064), (0, 0, False))
+            self.assertEqual(decode.call_count, 2)
+            self.assertEqual(self.run_batch(now=100_125, batch=10), (6, 0, False))
+            self.assertEqual(decode.call_count, 2)
+        self.assertEqual(self.dest.execute(
+            "SELECT seq FROM sqlite_sequence WHERE name='wechat_messages'"
+        ).fetchone(), (6,))
+        self.append(0, 7, 7, 100_126)
+        self.run_batch(now=100_126)
+        self.assertEqual(self.dest.execute("SELECT MAX(id) FROM wechat_messages").fetchone(), (7,))
 
     def test_backfill_keeps_upper_bound_until_history_is_complete(self):
         self.append(0, 1, 1, 10_000)

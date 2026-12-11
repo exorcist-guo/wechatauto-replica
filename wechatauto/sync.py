@@ -142,22 +142,22 @@ def cursor(row):
 
 
 def latest(source, chat):
-    rows = source.get_sync_messages(chat, limit=1, newest=True)
+    rows = source.get_sync_messages(chat, limit=1, newest=True, keys_only=True)
     return cursor(rows[0]) if rows else None
 
 
-def advance(source, chat, state, now, batch, repair_seconds, repair_interval):
-    """处理一个主批次和至多一个补扫批次，返回消息及是否还有已知积压。"""
+def advance(conn, source, chat, state, now, batch, repair_seconds, repair_interval):
+    """处理主批次和补扫页，返回待写消息、积压标志及扫描条数。"""
     if state["phase"] == "backfill":
         rows = source.get_sync_messages(chat, after=state["position"],
                                        through=state["ceiling"], since_time=state["since"],
                                        limit=batch)
         if len(rows) == batch:
             state["position"] = cursor(rows[-1])
-            return rows, True
+            return rows, True, len(rows)
         state["position"] = state.pop("ceiling")
         state["phase"] = "live"
-        return rows, True
+        return rows, True, len(rows)
 
     rows = source.get_sync_messages(chat, after=state["position"], limit=batch)
     if rows:
@@ -177,14 +177,28 @@ def advance(source, chat, state, now, batch, repair_seconds, repair_interval):
     if repair_seconds and repair is not None:
         recent = source.get_sync_messages(chat, after=repair["position"],
                                           through=repair["ceiling"], since_time=repair["since"],
-                                          limit=batch)
+                                          limit=batch, keys_only=True)
+        scanned = len(rows) + len(recent)
+        # 用完整扫描页推进补扫游标，即使本页全部已归档也要继续下一页。
         if len(recent) == batch:
             repair["position"] = cursor(recent[-1])
         else:
             state["repair"] = None
             state["next_repair"] = now + repair_interval
-        return rows + recent, len(rows) == batch or state["repair"] is not None
-    return rows, len(rows) == batch
+        pending = len(rows) == batch or state["repair"] is not None
+        live_keys = {(row["shard"], row["local_id"]) for row in rows}
+        missing = []
+        for row in recent:
+            key = (row["shard"], row["local_id"])
+            if key not in live_keys and not conn.execute(
+                "SELECT 1 FROM wechat_messages WHERE account=? AND chat_username=? AND shard=? AND local_id=?",
+                (source.account, chat, *key),
+            ).fetchone():
+                missing.append(key)
+        if missing:
+            rows.extend(source.get_sync_messages_by_key(chat, missing))
+        return rows, pending, scanned
+    return rows, len(rows) == batch, len(rows)
 
 
 def sync_batch(conn, source, chat, *, now, batch, backfill_days,
@@ -208,19 +222,22 @@ def sync_batch(conn, source, chat, *, now, batch, backfill_days,
             }
             if backfill:
                 state["ceiling"] = ceiling
-            rows, pending = [], backfill
+            rows, pending, scanned = [], backfill, 0
         else:
             state = json.loads(entry[0])
-            rows, pending = advance(source, chat, state, now, batch,
-                                    repair_seconds, repair_interval)
+            rows, pending, scanned = advance(conn, source, chat, state, now, batch,
+                                             repair_seconds, repair_interval)
 
         inserted = conn.executemany(
             """
             INSERT INTO wechat_messages (
                 account, chat_username, shard, local_id, sort_seq, sender_username,
                 message_type, create_time, content, synced_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (account, chat_username, shard, local_id) DO NOTHING
+            ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+            WHERE NOT EXISTS (
+                SELECT 1 FROM wechat_messages
+                WHERE account=?1 AND chat_username=?2 AND shard=?3 AND local_id=?4
+            )
             """,
             ((*key, row["shard"], row["local_id"], row["sort_seq"], row["sender_username"],
               row["type"], row["create_time"], row["content"], now) for row in rows),
@@ -234,7 +251,7 @@ def sync_batch(conn, source, chat, *, now, batch, backfill_days,
             """,
             (*key, json.dumps(state), now),
         )
-    return len(rows), inserted, pending
+    return scanned, inserted, pending
 
 
 def sync_round(conn, source, chats, *, budget, **options):
