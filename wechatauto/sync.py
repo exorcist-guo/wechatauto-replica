@@ -58,6 +58,12 @@ CREATE TABLE IF NOT EXISTS wechat_sender_names (
     display_name TEXT NOT NULL,
     PRIMARY KEY (account, sender_username)
 );
+CREATE TABLE IF NOT EXISTS wechat_attachment_state (
+    message_id INTEGER PRIMARY KEY,
+    retry_at INTEGER,
+    attempts INTEGER NOT NULL,
+    status TEXT NOT NULL
+);
 """
 
 
@@ -287,6 +293,43 @@ def sync_round(conn, source, chats, *, budget, **options):
     return int(bool(failures))
 
 
+def archive_attachments(conn, source, database, chats, limit=12, use_ui=False):
+    """补存已监控会话的新旧图片、文件卡片；缺件退避重试，不占用消息水位。"""
+    from .media import MediaDownloader
+    from .viewer import message_details, save_message_media
+
+    now = int(time.time())
+    rows = conn.execute(f"""
+        SELECT m.id, m.message_type, m.content, COALESCE(a.attempts, 0)
+        FROM wechat_messages m LEFT JOIN wechat_attachment_state a ON a.message_id=m.id
+        WHERE m.account=? AND m.chat_username IN ({','.join('?' for _ in chats)})
+          AND m.message_type IN ('图片','文件/链接/卡片')
+          AND (a.message_id IS NULL OR a.retry_at<=?)
+        ORDER BY COALESCE(a.retry_at,0), m.id LIMIT ?
+    """, (source.account, *chats, now, limit)).fetchall()
+    media = MediaDownloader(source, image_key_scan_timeout=0)
+    for mid, kind, content, attempts in rows:
+        status, retry = "已归档", None
+        if kind != "图片" and message_details(kind, content).get("media_kind") != "file":
+            status = "非附件"
+        else:
+            # 即使微信窗口无响应、任务被终止，该消息也不会一直堵在队首。
+            retry = now + min(7200, 120 * 2 ** min(attempts, 6))
+            with conn:
+                conn.execute("INSERT OR REPLACE INTO wechat_attachment_state VALUES (?,?,?,?)",
+                             (mid, retry, attempts + 1, "待补存"))
+            try:
+                save_message_media(database, mid, media=media, image_tier="full", use_ui=use_ui)
+                retry = None
+            except Exception as exc:
+                status = "待补存：" + type(exc).__name__
+                LOG.info("附件 ID %d %s，下轮到期重试", mid, status)
+        with conn:
+            conn.execute("""INSERT OR REPLACE INTO wechat_attachment_state
+                (message_id,retry_at,attempts,status) VALUES (?,?,?,?)""",
+                         (mid, retry, attempts + 1, status))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="定时同步微信本地会话到独立 SQLite")
     parser.add_argument("--chat", action="append", required=True, help="会话 username，可重复")
@@ -298,6 +341,7 @@ def main(argv=None):
     parser.add_argument("--budget", type=float, default=45, help="本轮开始新批次的时间预算（秒）")
     parser.add_argument("--repair-seconds", type=int, default=600, help="补扫窗口秒数；0 关闭")
     parser.add_argument("--repair-interval", type=int, default=60, help="两次补扫间隔秒数")
+    parser.add_argument("--attachment-ui", action="store_true", help="图片缓存无法导出时允许用微信窗口另存，适合专用电脑")
     args = parser.parse_args(argv)
     if (args.backfill_days < 0 or args.batch_size < 1
             or not math.isfinite(args.budget) or args.budget <= 0
@@ -353,6 +397,7 @@ def main(argv=None):
                 sync_sender_names(conn, source)
             except (sqlite3.Error, RuntimeError, OSError, ValueError):
                 LOG.warning("本轮未能更新发送者名称")
+            archive_attachments(conn, source, path, chats, use_ui=args.attachment_ui)
             return result
     except (sqlite3.Error, RuntimeError, OSError, ValueError) as exc:
         if handler is None:

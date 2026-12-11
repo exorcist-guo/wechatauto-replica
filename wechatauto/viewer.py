@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -51,35 +52,57 @@ def saved_image(directory, message_id):
     return None
 
 
-def save_message_image(database, message_id):
+def save_message_image(database, message_id, *, media=None, tier="best", use_ui=False):
     """按采集库 ID 导出本机已有的最佳图片副本。"""
     from PIL import Image
 
     from .db import WeChatDB
-    from .media import MediaDownloader
+    from .media import ImageKeyUnavailable, MediaDownloader
 
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as conn:
         id_column = message_id_column(conn)
         row = conn.execute(f"""
-            SELECT account, chat_username, local_id, shard, message_type
+            SELECT account, chat_username, local_id, shard, message_type, content
             FROM wechat_messages WHERE {id_column} = ?
         """, (message_id,)).fetchone()
     if row is None or row[4] != "图片":
         raise ValueError("该 ID 对应的记录不是图片消息")
-    account, chat, local_id, shard, _ = row
+    account, chat, local_id, shard, _, content = row
     directory = image_directory(database)
     existing = saved_image(directory, message_id)
     if existing:
         return existing[0]
 
-    source = WeChatDB(account=account)
+    source = media.db if media is not None else WeChatDB(account=account)
     if source.account != account:
         raise RuntimeError("当前无法读取该消息的微信账号")
     directory.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=directory) as temp:
-        exported = MediaDownloader(source).download_image(
-            chat, local_id, save_dir=temp, tier="best", shard=shard
-        )
+        downloader = media if media is not None else MediaDownloader(source)
+        try:
+            exported = downloader.download_image(chat, local_id, save_dir=temp, tier=tier, shard=shard)
+        except ImageKeyUnavailable:
+            if not use_ui:
+                raise
+            exported = None
+        if not exported and use_ui:
+            from .guia import WeChatGUI
+
+            start = content.find("<msg")
+            img = ElementTree.fromstring(content[start:].strip()).find("img") if start >= 0 else None
+            digests = {v.lower() for k, v in img.attrib.items()
+                       if k in {"md5", "hdmd5"} and re.fullmatch(r"[0-9a-fA-F]{32}", v)} if img is not None else set()
+            display = "文件传输助手" if chat == "filehelper" else source.group_id_to_name(chat)
+            if display and digests:
+                gui = WeChatGUI()
+                try:
+                    if gui._get_db().account == account and gui.open_chat(display, exact=True):
+                        exported = downloader.save_visible_image(chat, local_id, display, save_dir=temp,
+                                                                 shard=shard, gui=gui, scroll=True)
+                finally:
+                    gui.release_foreground()
+                if exported and hashlib.md5(Path(exported).read_bytes()).hexdigest() not in digests:
+                    raise ValueError("微信另存图片的摘要与消息不符，等待重试")
         if not exported:
             raise FileNotFoundError("微信本地缓存中没有这张图片")
         with Image.open(exported) as image:
@@ -105,7 +128,7 @@ def archived_media(directory, message_id):
     ]
 
 
-def save_message_media(database, message_id):
+def save_message_media(database, message_id, *, media=None, image_tier="best", use_ui=False):
     """沿用媒体导出接口，按采集库 ID 保存附件。"""
     from .db import WeChatDB
     from .media import MediaDownloader
@@ -120,7 +143,7 @@ def save_message_media(database, message_id):
         raise FileNotFoundError("找不到这条消息")
     account, chat, local_id, shard, message_type, content = row
     if message_type == "图片":
-        save_message_image(database, message_id)
+        save_message_image(database, message_id, media=media, tier=image_tier, use_ui=use_ui)
         return {"image_url": f"/api/images/{message_id}"}
     details = message_details(message_type, content)
     kind = details.get("media_kind")
@@ -130,11 +153,12 @@ def save_message_media(database, message_id):
     saved = archived_media(directory, message_id)
     if saved and kind != "forward":
         return {"attachments": saved}
-    source = WeChatDB(account=account)
+    source = media.db if media is not None else WeChatDB(account=account)
     if source.account != account:
         raise RuntimeError("当前无法读取该消息的微信账号")
     directory.mkdir(parents=True, exist_ok=True)
-    media = MediaDownloader(source)
+    if media is None:
+        media = MediaDownloader(source)
     target = directory / str(message_id)
     if target.is_symlink():
         raise ValueError("附件目录无效")

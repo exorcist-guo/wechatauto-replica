@@ -318,6 +318,8 @@ class MediaDownloader:
           每候选取前 16 字节作 AES-128 key 解密探针, 明文为 JPEG SOI 命中;
         - UTF-16LE: 字母数字与 0x00 交错形式。
         """
+        if self._image_key_scan_timeout == 0:
+            return None
         if probe is None:
             probe = self._probe_ct()
         if not probe:
@@ -1268,7 +1270,7 @@ class MediaDownloader:
 
     def save_visible_image(self, user: str, local_id: int, display: str,
                            save_dir: Optional[str] = None,
-                           shard: Optional[str] = None) -> Optional[str]:
+                           shard: Optional[str] = None, *, gui=None, scroll=False) -> Optional[str]:
         """通过微信的保存对话框导出当前会话里能唯一定位的图片。"""
         import win32api
         import win32con
@@ -1280,7 +1282,7 @@ class MediaDownloader:
 
         names = (display, "文件传输助手", "File Transfer") if user == "filehelper" else (display,)
         try:
-            gui = WeChatGUI()
+            gui = gui if gui is not None else WeChatGUI()
             hwnd = gui.main_hwnd
             uia = WeChatUIA(hwnd=hwnd)
             if not uia.ensure_window(wake=False) or uia.current_chat() not in names:
@@ -1301,6 +1303,10 @@ class MediaDownloader:
                     "local_id": (r["local_id"], r["shard"])}
                    for r in reversed(recent) if r["type"] in self._DB_ROW_KIND]
         index = self._align_index(visible, db_rows, (local_id, shard), min_score=1.0)
+        if index is None and scroll:
+            self._locate_image_row((local_id, shard), lst, db_rows, uia, hwnd, gui.pid, time.time() + 20)
+            visible = self._visible_rows(lst)
+            index = self._align_index(visible, db_rows, (local_id, shard), min_score=1.0)
         if index is None:
             return None
         row = self.db.get_message_row(user, local_id, local_type=3, shard=shard)

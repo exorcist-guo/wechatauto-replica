@@ -2,6 +2,8 @@
 
 # wechatauto —— 微信 4.x Windows 客户端自动化（wxauto 复刻版）
 
+微信采集专用电脑的安装、附件归档、按消息 ID 查文件及 ChatGPT 桌面对账任务配置，见[西环飞车桌面对账](tools/xihuan/西环飞车桌面对账.md)。
+
 ![PyPI version](https://img.shields.io/pypi/v/wechatauto-replica)
 ![PyPI downloads](https://img.shields.io/pypi/dw/wechatauto-replica)
 ![Python](https://img.shields.io/pypi/pyversions/wechatauto-replica)

@@ -12,7 +12,8 @@ param(
     [string]$Database,
     [string]$LogFile,
     [string]$TaskName = 'WeChatAutoMessageSync',
-    [switch]$Replace
+    [switch]$Replace,
+    [switch]$AttachmentUI
 )
 
 $ErrorActionPreference = 'Stop'
@@ -52,6 +53,7 @@ $arguments = @(
     ('--backfill-days ' + $BackfillDays)
 )
 foreach ($id in $Chat) { $arguments += '--chat "' + $id + '"' }
+if ($AttachmentUI) { $arguments += '--attachment-ui' }
 
 if ($existing) {
     # 通过任务计划程序更新操作，保留当前触发器和运行身份。
