@@ -1,4 +1,4 @@
-"""TMS 服务器端。读取当前归档范围，接收经 SSH 传入的增量包。"""
+"""TMS 服务器端。读取当前归档范围，校验并写入已鉴权的增量包。"""
 
 import json
 import os
@@ -86,17 +86,12 @@ def apply(conn, database, bundle):
         if row not in allowed:
             raise ValueError('附件没有对应的归档消息')
         path.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
-        gid = database.stat().st_gid
-        parent = path.parent
-        while parent != database.parent:
-            os.chown(str(parent), -1, gid)
-            parent = parent.parent
+        # 附件目录通过 setgid 继承只读组，接收服务不需要切换属主。
         with tempfile.NamedTemporaryFile(dir=str(path.parent), delete=False) as tmp:
             try:
                 with bundle.open(key) as stream:
                     shutil.copyfileobj(stream, tmp)
                 tmp.flush()
-                os.fchown(tmp.fileno(), -1, gid)
                 os.fchmod(tmp.fileno(), 0o640)
                 os.utime(tmp.name, ns=(stamp, stamp))
                 os.replace(tmp.name, str(path))

@@ -4,15 +4,19 @@ import argparse
 import hashlib
 import json
 import os
-import shutil
+import hmac
+import http.client
+import secrets
 import sqlite3
-import subprocess
+import time
 import tempfile
 import zipfile
 from contextlib import closing
 from pathlib import Path
 
-RECEIVER = 'python3 /usr/local/lib/tms-wechat-archive/receiver.py'
+HOST = 'tms-api.sznits.com'
+PREFIX = '/api/v1/wechat-finance/archive/sync/'
+KEY_PATH = Path(os.environ['LOCALAPPDATA']) / 'wechatauto_sync/archive-api.dpapi'
 COLUMNS = 'id,account,chat_username,shard,local_id,sort_seq,sender_username,message_type,create_time,content'
 
 
@@ -41,6 +45,7 @@ def prepare(source, remote, expected_scope, bundle):
                                'AND n.sender_username=m.sender_username').fetchall()
         limit = rows[-1][0] if rows else last
         files = {}
+        total = 0
         for kind in ('images', 'media'):
             root = source.with_name(source.name + '.' + kind)
             for path in root.glob('*' if kind == 'images' else '*/*'):
@@ -57,6 +62,11 @@ def prepare(source, remote, expected_scope, bundle):
                     continue
                 if not conn.execute('SELECT 1 FROM wechat_messages' + scope_join + ' WHERE id=?', (ident,)).fetchone():
                     continue
+                if stat.st_size > 96 * 1024 * 1024:
+                    raise ValueError('附件超过同步接口单文件限制')
+                if total + stat.st_size > 96 * 1024 * 1024 or len(files) >= 5000:
+                    continue  # 下次按服务端附件清单续传
+                total += stat.st_size
                 bundle.write(path, key)
                 after = path.stat()
                 if (stat.st_size, stat.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
@@ -66,25 +76,53 @@ def prepare(source, remote, expected_scope, bundle):
                                                  'senders': senders, 'files': files}, ensure_ascii=False).encode('utf-8'))
 
 
-def push(source, host, expected_scope):
-    ssh = [shutil.which('ssh.exe') or 'ssh', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
-           '-o', 'ConnectTimeout=15', host, RECEIVER]
-    # pythonw 没有控制台，两个 SSH 子进程也要显式禁止创建控制台窗口。
-    flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
-    remote = json.loads(subprocess.check_output(ssh + ['probe'], timeout=60, creationflags=flags))
+def request(action, secret, upload=None):
+    path = PREFIX + action
+    digest = hashlib.sha256()
+    size = 0
+    if upload is not None:
+        upload.seek(0)
+        for block in iter(lambda: upload.read(65536), b''):
+            digest.update(block)
+            size += len(block)
+        upload.seek(0)
+    stamp, nonce = str(int(time.time())), secrets.token_hex(16)
+    payload = '\n'.join(('POST', path, stamp, nonce, digest.hexdigest())).encode()
+    headers = {'X-Archive-Time': stamp, 'X-Archive-Nonce': nonce,
+               'X-Archive-Digest': digest.hexdigest(), 'Content-Length': str(size),
+               'Content-Type': 'application/zip',
+               'X-Archive-Signature': hmac.new(secret, payload, hashlib.sha256).hexdigest()}
+    with closing(http.client.HTTPSConnection(HOST, timeout=190)) as conn:
+        conn.request('POST', path, body=upload, headers=headers)
+        response = conn.getresponse()
+        if response.status != 200:
+            raise RuntimeError(f'TMS API {action} HTTP {response.status}')
+        return json.loads(response.read())
+
+
+def load_key():
+    import win32crypt
+    key = win32crypt.CryptUnprotectData(KEY_PATH.read_bytes(), None, None, None, 1)[1]
+    if len(key) != 32:
+        raise ValueError('同步密钥无效')
+    return key
+
+
+def push(source, expected_scope):
+    key = load_key()
+    remote = request('probe', key)
     with tempfile.TemporaryFile() as upload:
         with zipfile.ZipFile(upload, 'w', compression=zipfile.ZIP_DEFLATED) as bundle:
             prepare(source, remote, expected_scope, bundle)
-        upload.seek(0)
-        result = subprocess.run(ssh + ['apply'], stdin=upload, stdout=subprocess.PIPE, check=True,
-                                timeout=600, creationflags=flags)
-        return json.loads(result.stdout)
+        result = request('apply', key, upload)
+        if result['last'] < remote['last'] or not isinstance(result['messages'], int):
+            raise ValueError('同步结果异常')
+        return result
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--database', type=Path, default=Path(os.environ['LOCALAPPDATA']) / 'wechatauto_sync/messages.sqlite3')
-    parser.add_argument('--host', default='tms-prod')
     parser.add_argument('--scope', required=True)
     args = parser.parse_args()
-    print(json.dumps(push(args.database.resolve(), args.host, args.scope)))
+    print(json.dumps(push(args.database.resolve(), args.scope)))
