@@ -71,6 +71,9 @@ function renderChats() {
 function updateHeading() {
   const chat = state.selected;
   byId("chat-name").textContent = chat ? displayName(chat) : "聊天记录";
+  const groupId = chat?.chat_username.endsWith("@chatroom") ? chat.chat_username : "";
+  byId("chat-group-id").textContent = groupId;
+  byId("chat-group").hidden = !groupId;
   byId("chat-meta").textContent = chat?.last_success_at
     ? "最近同步 " + formatDate(chat.last_success_at)
     : chat ? "暂无同步时间" : "请选择会话";

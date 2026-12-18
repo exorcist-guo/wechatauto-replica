@@ -60,7 +60,7 @@ h1, h2, p { margin: 0; }
 .main-head { display: flex; gap: 16px; align-items: flex-start; justify-content: space-between; margin-bottom: 25px; }
 .main-heading { min-width: 0; }
 h1 { font-size: clamp(1.6rem, 3vw, 2.2rem); line-height: 1.25; letter-spacing: -.022em; overflow-wrap: anywhere; }
-#chat-meta { margin-top: 8px; color: var(--muted); font-size: .9rem; overflow-wrap: anywhere; }
+#chat-group, #chat-meta { margin-top: 8px; color: var(--muted); font-size: .9rem; overflow-wrap: anywhere; }
 .total { padding: 7px 11px; margin-top: 5px; border: 1px solid #c7d8c5; background: #e7f1e1; color: #27493a; border-radius: 7px; white-space: nowrap; font-size: .875rem; }
 .filters { display: grid; grid-template-columns: minmax(155px, 1.5fr) minmax(132px, .75fr) minmax(132px, .75fr) auto; align-items: end; gap: 12px; padding: 16px; border: 1px solid var(--border); border-radius: 12px; background: #f9fbf7; margin-bottom: 21px; }
 .field { min-width: 0; display: grid; gap: 7px; font-size: .875rem; font-weight: 600; color: #334640; }
