@@ -17,7 +17,7 @@
 
 Automate the **WeChat 4.x Windows desktop client** (not the web version): read messages, listen in real time, download media, export full history, read Moments (朋友圈), and send messages — by driving the local client directly.
 
-> **Current version:** 1.3.0.2 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53)
+> **Current version:** 1.3.0.10 · Windows 10/11 · Python 3.9+ (verified on 3.12) · WeChat **4.1.12+** (verified on 4.1.15.13 / 4.2.0.13 / 4.2.0.53 / 4.2.1.11 / 4.2.1.52)
 >
 > **Why this project exists:** the classic [wxauto](https://github.com/cluic/wxauto) relies on the UI Automation tree, which WeChat 4.x broke with self-drawn rendering (no accessibility nodes). wechatauto-replica is a drop-in-style replacement: messages are read through **local database decryption** (SQLCipher 4), and sending uses a **UIA + OCR hybrid** driver that auto-falls back between engines.
 
@@ -245,6 +245,59 @@ Three real technical routes: **read** = decrypt local SQLite/SQLCipher files (`R
 
 ## 📝 Changelog
 
+
+### v1.3.0.10 (2026-12-15)
+
+- **Faster image key discovery and downloads (issue #68 follow-up).**
+  - **kvcomm offline derivation**: WeChat writes `key_<code>_*.statistic` files under `%APPDATA%/Tencent/xwechat/net*/kvcomm`; the first numeric segment of the filename is the cfgDword used for the image key. A pure file-reading path (`MD5(str(code)+wxid)[:16]`, validated against a real V2 probe) finds the key in milliseconds without scanning WeChat process memory.
+  - **Cache-first resolution**: explicit key → local cache (`image_keys.json`) → kvcomm/cfgDword derivation → memory scan. Previously every `download_media` call triggered a full memory scan first, and kept re-scanning even after the key was found (measured 201 s first, 94 s second); cache hits now return immediately, and the XOR key is persisted with it. Live measurement: 1.15 s first, 2.90 s second.
+  - **Cache cfgDword**: once found, it is cached on the downloader so each image in the same process does not re-derive.
+- Read-only file access only; no injection and no writes to the WeChat process.
+
+### v1.3.0.9 (2026-12-13)
+
+- **Merge community PRs #70 / #72 / #74 (thanks @dhz1145).** Three defects reproduced and fixed on live WeChat:
+  - **#70 empty-label false failure**: WeChat 4.2.0.53 renders no member list for an empty label; `LabelMembers` mistook the "no members yet" empty state for `no-list`. Now returns `count=0, complete=true` only on an explicit empty state. (Fixes #69)
+  - **#72 wrong-account label writes with two clients**: the label manager window was found by global title, so it could target the other account's already-open window and report success while writing elsewhere. Now only the bound process is scanned; a stale binding fails instead of falling back. (Fixes #71)
+  - **#74 private-chat poke landing**: full-width messages made the old coordinate fall inside the bubble body (opening copy/translate). Now the avatar is located by DPI, window ownership is checked before the right click, and only a visible native "拍一拍" item in the bound window is clicked. (Fixes #73)
+- Verification: `tests/` 126/126; offline selftest 588/588.
+
+### v1.3.0.8 (2026-12-13)
+
+- **Harden WeChat 4.2.1.52 image-key discovery (issue #68 follow-up).** The 1.3.0.7 wxid structural scan assumes a cfg layout that some machines do not have, so it still failed there. Add a second path: derive the XOR key from thumbnail tails (= cfgDword & 0xFF), keep only in-memory uint32 candidates matching that low byte, then confirm uniquely by deriving the key and decrypting real image ciphertext. Either path succeeding is enough; no reliance on a fragile object layout.
+- **New read-only diagnostic `python -m wechatauto.diagnose_image_key`**: prints status for probe / thumbnails / XOR / structural scan / xor fallback (never key bytes) so failures can be reported precisely.
+- Live 4.2.1.52 with cache cleared and no image opened: full chain found the key in ~43 s; the xor fallback alone hit in 9.5 s.
+
+### v1.3.0.7 (2026-12-13)
+
+- **Fix: automatic image-key discovery on WeChat 4.2.1.52 without opening any image (issue #68, now resolved).** Both the cfg singleton chain and the landmark chain are broken on this version, leaving `cfg_dword` empty so the image key could never be derived. The new path uses the cfg object layout — `cfgDword` sits next to the `wxId` string — to locate a small set of candidates in memory, then confirms the unique one by deriving the image key and decrypting real image ciphertext. On a live 4.2.1.52 client with the cache cleared, it found the key in about 60 s without opening any image; 193/200 image headers decrypted.
+- **Read-only throughout**: the structural scan only uses ReadProcessMemory — no injection, no writes, no debugger.
+- Keeps the previous fixes: the scan probe uses only the strict JPEG/PNG check (no false positives), and raw 16-byte keys are restored via latin-1 (no UTF-8 expansion).
+
+### v1.3.0.6 (2026-12-13)
+
+- **Fix a false-positive image-key match (issue #68 follow-up).** The scan probe kept a lax `out[:3] == ff d8 ff` condition that random data could satisfy; the invalid key was then persisted but failed strict validation, showing up as "found but unusable / `detect_image_key(refresh=True)` returns None". The probe now uses the same strict JPEG/PNG check as validation, so invalid keys are not stored.
+- **Fix restoration of raw 16-byte keys.** Raw keys are restored via `latin-1` (UTF-8 would expand a high-byte 16-byte key to 26 bytes and break decryption); regression tests cover both the validation rule and key encoding.
+- Note: strict re-verification shows 4.2.1.52 no longer keeps the key resident in process memory the way older versions did, so a pure memory scan cannot reliably retrieve it. Issue #68 has been reopened for further investigation.
+
+### v1.3.0.5 (2026-12-12)
+
+- **Fix: automatic image-key discovery on WeChat 4.2.1.52 without opening any image (issue #68).** The key is no longer resident as 32-hex text but as raw 16 bytes; the previous scanner only recognised ASCII/UTF-16 text, so the key was visible only during the short preview window. A raw 16-byte sliding-window fallback now verifies each candidate with an AES probe.
+- **Tighter JPEG validation**: after `ff d8 ff` a legal segment marker is required (JFIF / Exif / valid marker + zero length high byte), avoiding random `ff d8 ff` false positives from raw-byte scanning; raw keys are persisted via `latin-1` so all 16 bytes round-trip.
+- Verification: live WeChat 4.2.1.52 with persisted key cleared, `detect_image_key(refresh=True)` found the key automatically in 34.7 s without opening any image and decrypted images successfully; `tests/` 118/118; offline selftest 571/571 (6 new key checks). The fast deterministic cfg derivation remains broken on this version but is no longer required.
+
+### v1.3.0.4 (2026-12-12)
+
+- **Fixed ten defects reported in issue #67.** Message listening no longer drops the first message of a session discovered at runtime; connection-level callback errors now reach `db.Listener` so its retry path can run (the wrappers no longer swallow them and advance the watermark); calling `GetAllMessage` / `GetNewMessage` / `GetMessageById` / `GetMessageByHash` / `GetLastMessage` before `ChatWith()` now raises a clear `RuntimeError` instead of recursing to `RecursionError`.
+- **`AutoFileDownloader`** now accepts both Chinese message type names and the 4.2.x composite `local_type` (e.g. `(6<<32)|49`), so the automatic file/image download path no longer silently no-ops. Fixed the `default_kind` → `kind` keyword mismatch in `MomentObserver.capture()`, a call to a nonexistent `detect_image_key` helper, and `LabelOps.add_members(verify=True)` returning `ok=True` when verification failed.
+- **Database robustness:** WAL merge now stops at the last committed frame (uncommitted tail frames are excluded) and retries three times; the zstd "module missing" sentinel is consistent (`None` on every call); attachment/voice self-sender checks resolve the per-shard `Name2Id` mapping instead of hard-coding `real_sender_id == 2`.
+- Verification: `tests/` 118/118; all 18 `tools/test_*.py` suites green; selftest offline groups 449/449 and full run green except the live-OCR `sessions` group, whose session names are themselves OCR-unstable filenames. Ten new `issue67` regression checks added.
+
+### v1.3.0.3 (2026-12-02)
+
+- ⚠️ **Important fix: WeChat 4.2.1.11 cfg master-key extraction.** The `global_config` landmark + pointer chain that worked through 4.2.0.53 is completely broken in 4.2.1.11 — the field at `pos-0x138` is now ASCII config text, not a pointer. The cfg object is now located via a **global singleton** at a fixed RVA (`0xbcfbce8` → `[singleton+0x068]` → cfg). The master-key cipher moved to `cfg+0x2F8` (long string, data in heap); the image-digest mask stays at `cfg+0x2B8`. Three XOR key materials are extracted from the DLL movabs cluster and tried in order; the `_looks_like_hex_text` filter skips the digest mask, and page-1 HMAC validation confirms the real master key. Older-version chains (landmark + `CFG_PTR_BACKS`, mgr singleton) are retained as fallbacks. (#23, #65)
+- **Merged PR #65** (NothingFumo): 4.2.0.13 cfg key recovery — multi-cluster candidate extraction (`(material, cipher_off)` pairs), `_looks_like_hex_text` digest-mask filter, chunked module read, `bytes.rfind` landmark scan, and `validate` callback (page-1 HMAC) for candidate disambiguation.
+- Validation: `tests/` 118/118; `tools/selftest.py` 561/1 (sole failure is the unrelated live-OCR `get_sessions` UI test, not a key-extraction regression); `tools/test_database_binding.py` 16/16, `test_db_path_root.py` 43/43, `test_db_shard.py` 46/46 (incl. real-machine filehelper 947-row shard merge). Live on WeChat 4.2.1.11: master key extracted, 24/24 DB keys derived, filehelper messages read (image messages with correct sender).
 
 ### v1.3.0.2 (2026-11-24)
 

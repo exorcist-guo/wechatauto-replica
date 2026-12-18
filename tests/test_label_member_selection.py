@@ -3,7 +3,8 @@ import sys
 import unittest
 from dataclasses import dataclass
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from wechatauto.labels import LabelOps
@@ -11,6 +12,36 @@ from wechatauto import labels as labels_module
 
 
 HEADER_CLASS = "mmui::ContactsManagerHBoxlayoutClickArea"
+
+
+class LabelWindowOwnershipTests(unittest.TestCase):
+    def setUp(self):
+        titles = {11: labels_module.MGR_TITLE, 12: labels_module.PICKER_TITLE,
+                  20: "微信", 21: labels_module.MGR_TITLE, 22: labels_module.PICKER_TITLE}
+        self.gui = Mock()
+        self.gui.EnumWindows.side_effect = lambda collect, arg: [collect(h, arg) for h in titles]
+        self.gui.IsWindowVisible.return_value = True
+        self.gui.GetWindowText.side_effect = titles.__getitem__
+        self.gui.GetClassName.return_value = labels_module.QT_SHELL_CLS
+        self.gui.GetWindowRect.return_value = (0, 0, 120, 100)
+        self.uia = SimpleNamespace(hwnd=20, _bound_pid=2, _candidate_hwnds=lambda: [20],
+                                   _pid_from_hwnd=lambda h: 1 if h < 20 else 2)
+        self.ops = LabelOps(uia=self.uia)
+        gui_patch = patch.object(labels_module, "win32gui", self.gui)
+        gui_patch.start()
+        self.addCleanup(gui_patch.stop)
+
+    def test_same_title_manager_and_picker_belong_to_bound_account(self):
+        self.assertEqual(self.ops._top(labels_module.MGR_TITLE), 21)
+        self.assertEqual(self.ops._top(labels_module.PICKER_TITLE), 22)
+        with patch.object(self.ops, "_control", side_effect=lambda h: h):
+            self.assertEqual(self.ops._popup_windows(), [(22, 22)])
+
+    def test_stale_binding_never_scans_other_accounts(self):
+        self.uia._candidate_hwnds = lambda: []
+        self.assertEqual(self.ops._top(labels_module.MGR_TITLE), 0)
+        self.assertEqual(self.ops._popup_windows(), [])
+        self.gui.EnumWindows.assert_not_called()
 
 
 @dataclass
@@ -230,6 +261,30 @@ class MemberTable(LabelOps):
             self.selected.clear()
         self._sync_tree()
         return {"ok": True, "reason": "ok", "point": at}
+
+
+class ReadEmptyLabelTests(unittest.TestCase):
+    def test_empty_state_requires_explicit_zero_and_visible_native_text(self):
+        for count, text, hidden, expected in (
+                (0, "当前标签暂无成员", False, True),
+                (0, "当前标签暂无成员", True, False),
+                (0, "加载中", False, False),
+                (1, "当前标签暂无成员", False, False)):
+            with self.subTest(count=count, text=text, hidden=hidden):
+                table = MemberTable(names=())
+                table.remaining = count
+                message = Node(text, kind="TextControl")
+                message.IsOffscreen = hidden
+                table.win.set_children([table.tag, message])
+                with (patch.object(table, "_sync_tree"),
+                      patch("wechatauto.labels.time.sleep"),
+                      patch("wechatauto.labels.time.time", side_effect=range(0, 100, 4))):
+                    result = table.label_members("临时标签", scroll=False)
+                self.assertEqual(result["ok"], expected, result)
+                self.assertEqual(result["members"], [])
+                self.assertEqual(result["reason"], "bottom" if expected else "no-list")
+                if expected:
+                    self.assertEqual((result["count"], result["complete"]), (0, True))
 
 
 class RemoveMemberTests(unittest.TestCase):

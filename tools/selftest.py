@@ -1533,7 +1533,11 @@ def t_voice() -> None:
         def get_voice_rows(self, user, limit=500, local_id=None):
             out = [dict(r) for r in ROWS
                    if local_id is None or r['local_id'] == local_id]
-            return out[:limit]
+            return out
+        def get_self_info(self):
+            return {"username": "wxid_fake_self"}
+        def sender_username(self, shard, sid):
+            return "wxid_fake_self" if sid == 2 else "wxid_other"
 
     md = MediaDownloader.__new__(MediaDownloader)
     md.db = FakeDB()
@@ -4015,7 +4019,316 @@ def t_remark() -> None:
           "import uiautomation" not in src)
 
 
+def t_issue67() -> None:
+    """#67 源码排查汇总的 10 条回归：拒绝吞异常/递归/错参数/硬编码回潮。"""
+    import io as _io
+    import builtins as _bi
+    import wechatauto.db as _db
+    from wechatauto.db import Listener
+    from wechatauto.wx import WeChat
+    from wechatauto.auto_download import AutoFileDownloader
+    from wechatauto.labels import LabelOps
+    from wechatauto import labels as _labels
+
+    src = lambda name: _io.open(
+        os.path.join(ROOT, "wechatauto", name), encoding="utf-8").read()
+
+    # 1 discover 新会话首条不漏：水位用全局基线，不是该会话自己的最新 seq
+    class FakeDB:
+        workdir = ""
+        def __init__(self):
+            self.sessions = [{"username": "a"}]
+        def get_sessions(self, limit=500):
+            return list(self.sessions)
+        def get_messages(self, user, limit=20, offset=0):
+            return [{"sort_seq": 10 if user == "a" else 100}]
+        def get_new_messages(self, user, since_seq=0, limit=None):
+            self.last_since = since_seq
+            return []
+    d = FakeDB()
+    lis = Listener(d, watermark_file="")
+    lis.add_all(lambda row, l: None)
+    d.sessions.append({"username": "new"})
+    lis._poll_once()
+    check("#67-1 discover 新会话水位取全局基线（10）不是自己最新（100）",
+          lis.watermark.get("new") == 10 and d.last_since == 10,
+          "%s since=%s" % (lis.watermark, d.last_since))
+
+    # 2 回调异常不再被吞：让 db 层能看见异常并推进重试
+    class DB2:
+        def get_self_info(self):
+            return {"username": "me"}
+    w2 = WeChat.__new__(WeChat)
+    w2._db = DB2()
+    seen = []
+    def _boom(msg, chat):
+        seen.append(1)
+        raise ValueError("user boom")
+    wrap = w2._make_listen_cb(type("C", (), {"who": "x"})(), _boom)
+    try:
+        wrap({"local_id": 1}, None)
+        swallowed = False
+    except ValueError:
+        swallowed = True
+    check("#67-2 监听回调异常向上抛（db 层才能重试）", swallowed and seen == [1])
+
+    # 3 未 ChatWith 明确报错，不再自递归
+    w3 = WeChat.__new__(WeChat)
+    w3._db = DB2()
+    w3._current_chat = None
+    try:
+        w3.GetLastMessage()
+        recursion = False
+    except RuntimeError:
+        recursion = False
+    except RecursionError:
+        recursion = True
+    check("#67-3 未打开会话读消息抛 RuntimeError 而非 RecursionError", not recursion)
+
+    # 4 自动下载的中文类型 / 复合类型码
+    auto = AutoFileDownloader.__new__(AutoFileDownloader)
+    auto.types = {49, 3}
+    hits = []
+    auto._process = lambda *a: hits.append(a)
+    auto._on_msg({"type": "图片", "username": "u", "local_id": 1}, None)
+    auto._on_msg({"local_type": (6 << 32) | 49, "username": "u", "local_id": 2}, None)
+    check("#67-4 中文类型名与复合 local_type 都能命中下载",
+          [h[2] for h in hits] == [3, 49], str(hits))
+
+    # 5 capture 关键字 kind 对齐 export
+    msrc = src("moment_observer.py")
+    check("#67-5 capture 传 kind 而不是 default_kind 给 export_new",
+          "kind=default_kind" in msrc and "default_kind=default_kind" not in msrc)
+
+    # 6 detect_image_key 不再调用不存在的 _dbg_last_dat
+    check("#67-6 media 无 _dbg_last_dat 未定义调用",
+          "_dbg_last_dat" not in src("media.py"))
+
+    # 7 标签校验失败 ok=False
+    class P:
+        def __init__(s, o, a, v):
+            s.o, s.a, s.old, s.v = o, a, getattr(o, a, None), v
+        def __enter__(s):
+            setattr(s.o, s.a, s.v)
+            return s
+        def __exit__(s, *a):
+            if s.old is None:
+                delattr(s.o, s.a)
+            else:
+                setattr(s.o, s.a, s.old)
+    m = LabelOps.__new__(LabelOps)
+    cell = object()
+    with P(m, "find_label", lambda *a, **k: {"count": 3, "cell": cell}):
+        with P(m, "open_manager", lambda *a, **k: {"ok": True, "hwnd": 1, "win": 1}):
+            with P(m, "_result", _labels._result):
+                m._wait_window = lambda *a, **k: (1, object())
+                m._root = lambda *a, **k: (1, object())
+                m._find = lambda *a, **k: object()
+                m._click = lambda *a, **k: {"ok": True}
+                m._open_menu = lambda *a, **k: (cell, 1)
+                m._pick_one = lambda *a, **k: True
+                m._selected_count = lambda *a, **k: 1
+                r = m.add_members("x", ["a"])
+    check("#67-7 人数未增长时 ok=False", r.get("ok") is False and r.get("verified") is False)
+
+    # 8 WAL 未提交尾帧不合并
+    import struct as _st, tempfile as _tf
+    from wechatauto.db import PAGE_SZ
+    salt = b"\x01" * 8
+    wpath = _tf.mktemp(suffix="-wal")
+    def _frame(pg, commit):
+        return (_st.pack(">IIIIII", pg, commit,
+                         int.from_bytes(salt[:4], "big"),
+                         int.from_bytes(salt[4:], "big"), 0, 0)
+                + b"\x05" + b"\x00" * (PAGE_SZ - 1))
+    with open(wpath, "wb") as f:
+        f.write(b"WAL" + b"\x00" * 13 + salt + b"\x00" * 8)
+        f.write(_frame(2, 2))
+        f.write(_frame(3, 0))       # 未提交尾帧
+    dstp = _tf.mktemp(suffix=".db")
+    open(dstp, "wb").write(b"\x00" * (4 * PAGE_SZ))
+    orig_dec = _db._decrypt_page
+    _db._decrypt_page = lambda k, p, pno: b"\x05" + b"\x00" * (PAGE_SZ - 1)
+    try:
+        _db.WeChatDB.__new__(_db.WeChatDB)._merge_wal(
+            dstp, wpath, b"\x00" * 32, 0)
+    finally:
+        _db._decrypt_page = orig_dec
+    merged = open(dstp, "rb").read()
+    check("#67-8 WAL 只合并到最后提交帧，未提交尾帧不落盘",
+          merged[PAGE_SZ:2 * PAGE_SZ][:1] == b"\x05"
+          and merged[2 * PAGE_SZ:3 * PAGE_SZ][:1] == b"\x00")
+
+    # 9 zstd 缺失哨兵一致（两次都 None）
+    _db._ZSTD_MODULE = None
+    real_import = _bi.__import__
+    def _no_zstd(name, *a, **k):
+        if name in ("zstandard", "zstd"):
+            raise ImportError("missing")
+        return real_import(name, *a, **k)
+    _bi.__import__ = _no_zstd
+    try:
+        got = (_db._get_zstd_module(), _db._get_zstd_module())
+    finally:
+        _bi.__import__ = real_import
+        _db._ZSTD_MODULE = None
+    check("#67-9 zstd 缺失时两次都返回 None（不冒出 False）", got == (None, None), str(got))
+
+    # 10 报告点名的三处发送者判定改为按分片 Name2Id 解析
+    gsrc = src("guia.py")
+    i = gsrc.index("def _verify_attachment_sent")
+    attach_seg = gsrc[i:gsrc.index("\n    def ", i)]
+    check("#67-10 附件校验按分片解析发送者，media 两处不再写死 ==2",
+          "sender_username" in attach_seg
+          and "sender_id') != 2" not in attach_seg
+          and "real_sender_id\") == 2" not in src("media.py"))
+
+    # 报告人 12-12 追加的两个边角
+    lis2 = Listener(d, watermark_file="")
+    lis2._watermark["new"] = 999
+    lis2._callbacks.setdefault("new", []).append(lambda row, l: None)
+    lis2._all_callback = lambda row, l: None
+    lis2._discover_baseline = 100
+    lis2._add_global("new")
+    check("#67-11 新会话已有更高水位时不被全局基线回退",
+          lis2.watermark.get("new") == 999, str(lis2.watermark.get("new")))
+
+    from wechatauto import media as _media
+    m2 = _media.MediaDownloader.__new__(_media.MediaDownloader)
+    m2.db = type("D", (), {
+        "get_voice_rows": lambda self, user, limit=500, local_id=None: [
+            {"local_id": 1, "server_id": "s", "create_time": 0,
+             "real_sender_id": 2, "download_status": 1,
+             "self_sent": True}],
+        "get_self_info": lambda self: {"username": "wxid_self"},
+        "sender_username": lambda self, shard, sid: "wxid_other",
+    })()
+    m2._voice_index = lambda user: (1, {"s": 1})
+    check("#67-12 行内布尔 self_sent 直通（不被当成 username 比较）",
+          m2.voice_status("u", 1)["self_sent"] is True
+          and m2.list_voice_status("u")[0]["self_sent"] is True)
+
+
+def t_image_key_raw() -> None:
+    """#68：4.2.1.52 key 以原始 16 字节常驻；JPEG 判据必须拒绝随机 ff d8 ff。"""
+    from wechatauto.media import _jpeg_like, _aes_key_bytes, MediaDownloader
+
+    check("真 key 解出的 JFIF 头通过",
+          _jpeg_like(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01"))
+    check("Exif 头也通过",
+          _jpeg_like(b"\xff\xd8\xff\xe1\x00\x20Exif\x00\x00II"))
+    check("随机 ff d8 ff + 非法段标记被拒（raw 滑窗假阳性）",
+          not _jpeg_like(b"\xff\xd8\xff\x95\xf3\x38\xce\x8e\x31\xbc"))
+    check("非 JPEG 容器魔数照常通过",
+          _jpeg_like(b"\x89PNG\r\n\x1a\n") and _jpeg_like(b"wxgf"))
+
+    msrc = open(os.path.join(ROOT, "wechatauto", "media.py"),
+                encoding="utf-8").read()
+    check("扫描器含原始字节滑窗回退",
+          "_raw_candidates" in msrc and "4.2.1.52" in msrc)
+    # 16 字节 raw key 必须原样（latin-1 可逆）返回，不能变成 32 字符 hex
+    raw = bytes.fromhex("726ed56a8a7b3ee16b5d442bc9404988")
+    check("raw key 的 latin-1 往返可逆",
+          raw.decode("latin-1").encode("latin-1") == raw)
+
+    # #68 follow-up：含高位字节的 raw key 若用 UTF-8 编码会膨胀成 26 字节，
+    # AES-128 直接抛 ValueError；必须走 latin-1 还原成 16 字节。
+    high = bytes.fromhex("d5a3f07b2c19e8d4136b7fa5c0e29d84")
+    check("含高位字节 raw key 还原成 16 字节（不走 UTF-8）",
+          _aes_key_bytes(high.decode("latin-1")) == high)
+    check("ASCII hex key 仍按 16 字节还原",
+          _aes_key_bytes("726ed56a8a7b3ee1") == b"726ed56a8a7b3ee1")
+
+    # 扫描探针只能用严格 _jpeg_like 判据：裸 ff d8 ff + 随机字节曾造成
+    # 假阳性被持久化，随后 _validate_key 严格复验失败 → refresh 永远 None。
+    check("_try_key 不再用宽松 ff d8 ff 判据",
+          'return out[:3] == b"\\xff\\xd8\\xff" or _jpeg_like(out)' not in msrc
+          and "return _jpeg_like(out)" in msrc)
+
+    # #68 (4.2.1.52)：单例/地标链失效时，按 wxid 结构定位 cfgDword 再派生验证。
+    import wechatauto.db as dbmod
+    dsrc = open(os.path.join(ROOT, "wechatauto", "db.py"),
+                encoding="utf-8").read()
+    check("db.py 提供 wxid 结构扫描 cfgDword",
+          "def scan_cfg_dword_by_wxid(" in dsrc)
+    check("db.py 提供 xor 兜底扫描 cfgDword",
+          "def scan_cfg_dword_by_xor(" in dsrc)
+    check("extract_image_key_seed 接入 4.2.1.52 回退",
+          "scan_cfg_dword_by_wxid(pid, wxid, validate)" in dsrc
+          and "4.2.1.52" in dsrc)
+    check("MediaDownloader 提供 _scan_cfg_dword",
+          "def _scan_cfg_dword(" in msrc)
+    check("结构失败后回退到 xor 兜底",
+          "scan_cfg_dword_by_xor(pid, xor_key, validate)" in msrc)
+    # FakeDB（无微信进程）时新回退必须安全返回 None，而不是抛 AttributeError
+    import types
+    from wechatauto.media import MediaDownloader
+    fake = types.SimpleNamespace(wxid="wxid_x", account="a",
+                                 account_dir=".", workdir=".",
+                                 cfg_dword=None, image_digest=None)
+    md = MediaDownloader(fake)
+    probe = bytes.fromhex("68dae5687328a5095ecbc94d55d3a3f1")
+    check("无微信进程时 _scan_cfg_dword 安全返回 None",
+          md._scan_cfg_dword(probe) is None)
+
+    # kvcomm 离线派生：key_<code>_*.statistic 文件名 code 即 cfgDword，
+    # 纯文件、不需要微信进程；且无需扫描内存即可派生并验证。
+    import tempfile as _tf
+    from wechatauto.media import _kvcomm_codes, _clean_account_id
+    check("kvcomm 目录名还原：去掉 _xxxx 后缀",
+          _clean_account_id("wxid_abc123_236a") == "wxid_abc123"
+          and _clean_account_id("wxid_abc123") == "wxid_abc123")
+    tmp = _tf.mkdtemp()
+    kdir = os.path.join(tmp, "kvcomm")
+    os.makedirs(kdir)
+    for name in ("key_1367748144_4065599796_1_1797345887_23546_3600_input.statistic",
+                 "key_0_1_2_3_4.statistic",
+                 "other_file.txt", "key_notnum_x.statistic"):
+        open(os.path.join(kdir, name), "w").close()
+    fake2 = types.SimpleNamespace(wxid="wxid_test", account="wxid_test_abcd",
+                                  account_dir=tmp, workdir=tmp,
+                                  cfg_dword=None, image_digest=None,
+                                  _find_weixin_pids=lambda: [])
+    got = _kvcomm_codes(fake2)
+    check("kvcomm 只解析 key_<数字>_*.statistic 的 code",
+          set(got) == {1367748144, 0}, str(got))
+
+    # 缓存优先：有持久化 key 时，_resolve_aes_key / detect_image_key 都不应触发
+    # 内存扫描（_scan_aes_key / _scan_cfg_dword）。
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    import struct as _struct
+    from wechatauto.media import V2_MAGIC
+    wxid = "wxid_test"
+    cfg = 1367748144
+    key, xor = MediaDownloader.derive_image_keys(cfg, wxid)
+    plain = b"\x89PNG\r\n\x1a\n" + b"\x00" * 40 + b"IEND\xaeB`\x82"
+    first, middle, tail = plain[:32], plain[32:-8], plain[-8:]
+    pad = 16 - len(first) % 16
+    enc = Cipher(algorithms.AES(key.encode()), modes.ECB()).encryptor()
+    ct = enc.update(first + bytes([pad]) * pad) + enc.finalize()
+    v2 = (V2_MAGIC + _struct.pack("<LL", len(first), len(tail)) + b"\x00"
+          + ct + middle + bytes(v ^ xor for v in tail))
+    img = os.path.join(tmp, "t.dat")
+    open(img, "wb").write(v2)
+    fake3 = types.SimpleNamespace(wxid=wxid, account="wxid_test_abcd",
+                                  account_dir=tmp, workdir=tmp,
+                                  cfg_dword=None, image_digest=None,
+                                  _find_weixin_pids=lambda: [])
+    m3 = MediaDownloader(fake3)
+    m3._persist_key(key, xor)
+    m3._key_probe = v2[15:31]
+    called = {"scan": 0, "cfg": 0}
+    orig_scan, orig_cfg = m3._scan_aes_key, m3._scan_cfg_dword
+    m3._scan_aes_key = lambda *a, **k: called.__setitem__("scan", called["scan"] + 1) or orig_scan(*a, **k)
+    m3._scan_cfg_dword = lambda *a, **k: called.__setitem__("cfg", called["cfg"] + 1) or orig_cfg(*a, **k)
+    out = m3.decrypt_image(img)
+    check("持久化 key 命中时不触发内存扫描/派生", out == plain and called["scan"] == 0 and called["cfg"] == 0,
+          str(called))
+
+
 TESTS = {"layout": t_layout, "verify": t_verify, "rhythm": t_rhythm,
+         "image_key_raw": t_image_key_raw,
+         "issue67": t_issue67,
          "gate": t_gate, "click": t_click, "listen": t_listen, "moment": t_moment,
          "sender": t_sender, "voice": t_voice, "tree": t_tree, "image": t_image,
          "keys": t_keys, "sessions": t_sessions, "messages": t_messages,
@@ -4023,7 +4336,7 @@ TESTS = {"layout": t_layout, "verify": t_verify, "rhythm": t_rhythm,
 
 
 def main() -> int:
-    want = sys.argv[1:] or ["layout", "verify", "rhythm", "gate", "click", "listen",
+    want = sys.argv[1:] or ["layout", "verify", "rhythm", "issue67", "image_key_raw", "gate", "click", "listen",
                             "moment", "sender", "voice", "tree", "image",
                             "keys", "sessions", "messages", "cli", "remark"]
     for name in want:

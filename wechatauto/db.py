@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import ctypes
+import array
 import glob
 import hashlib
 import hmac as hmac_mod
@@ -36,7 +37,7 @@ import threading
 import time
 import unicodedata
 from ctypes import wintypes
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from wechatauto.logger import wxlog
@@ -51,7 +52,7 @@ CONFIG_XOR_MASK = bytes.fromhex(
 )
 HEX_LITERAL_RE = re.compile(rb"[xX]'([0-9a-fA-F]{64,192})'")
 
-# 主密钥 cfg 提取(ReadWeixinKey-rev 同源, 每版本需重采锚点):
+# 主密钥 cfg 提取(同源算法, 每版本需重采锚点):
 #   weixin.dll 特征码(sub_1803308D0 机器码前缀, 其后 4×movabs 立即数 = XOR 材料)
 MASTER_DLL_PATTERN = bytes.fromhex(
     "83ec404889d64889cb0f57c00f1142100f11024c8bb1c8020000"
@@ -60,13 +61,19 @@ MASTER_DLL_PATTERN = bytes.fromhex(
     "000f10030f110648b8"
 )
 MASTER_DLL_VERIFY = (b"488944242048b8", b"488944242848b8", b"488944243048b8")
+# 4.1.13+ 解密函数内的 XOR 核心循环特征（用于确认 movabs 簇属于 dbKey 解密）
+MASTER_XOR_CORE = bytes.fromhex("0fb64c0c2030")
 CFG_LANDMARK = b"global_config"   # cfg 对象地标字符串(SSO 内联)
-CFG_PTR_BACK = 0x138              # 地标前指针链回退偏移(版本敏感: 4.1.10.31=0x130)
+CFG_PTR_BACKS = (0x130, 0x138)    # 地标前指针链回退偏移候选(4.1.10.31=0x130, 4.1.7+/4.2.0.13=0x138)
+MODULE_READ_CHUNK = 8 * 1024 * 1024  # 大模块分块读取，避免单次 RPM 失败
 MGR_SINGLETON_RVA = 0xBB6B788      # 4.2.0.53: 管理器单例槽 RVA（版本敏感，静态重采）
 CFG_OFFSET = 0x68                 # v18 → cfg 指针偏移(版本敏感)
 CFG_DWORD_OFF = 0x40              # cfgDword(图片密钥派生源)
 CFG_WXID_OFF = 0x48               # wxId std::string
 CFG_CIPHER_OFF = 0x2B8            # dbKey 密文 std::string
+# 4.2.1.11: cfg 对象改由全局单例直取（global_config 地标链已失效）
+CFG_SINGLETON_RVA = 0xbcfbce8      # 4.2.1.11: 全局单例槽 RVA（版本敏感，静态重采）
+CFG_SING_OFF = 0x068              # 4.2.1.11: cfg 对象在单例内的偏移
 
 MSG_TYPE_NAMES = {
     1: "文本",
@@ -232,7 +239,7 @@ def _sqlite_text_factory(data: bytes):
 
 
 # ---------------------------------------------------------------------------
-# 主密钥 cfg 提取(ReadWeixinKey-rev 同源; 锚点每版本重采)
+# 主密钥 cfg 提取(同源算法; 锚点每版本重采)
 # ---------------------------------------------------------------------------
 def _find_weixin_module(pid: int) -> Optional[Tuple[int, int, str]]:
     """返回 (模块基址, 模块大小, 路径); weixin.dll 为微信 4.x 主模块"""
@@ -259,17 +266,8 @@ def _find_weixin_module(pid: int) -> Optional[Tuple[int, int, str]]:
     return None
 
 
-def _extract_movabs_xor_key(dll_path: str) -> Optional[bytes]:
-    """从 weixin.dll 特征码后提取 4×movabs 立即数拼接成 32 字节 XOR 材料。
-
-    特征码(sub_1803308D0 前缀)后紧跟 4 个 '48 b8 <imm64>' movabs 指令,
-    立即数即主密钥的 XOR 材料。小版本通常不改此代码段, 大版本需重采。
-    """
-    try:
-        with open(dll_path, "rb") as f:
-            data = f.read()
-    except OSError:
-        return None
+def _extract_movabs_xor_key_from_data(data: bytes) -> Optional[bytes]:
+    """从 weixin.dll 映像字节提取老链 4×movabs 立即数（32 字节 XOR 材料）。"""
     hit = data.find(MASTER_DLL_PATTERN)
     if hit < 0:
         return None
@@ -289,6 +287,92 @@ def _extract_movabs_xor_key(dll_path: str) -> Optional[bytes]:
         return bytes.fromhex(key)
     except ValueError:
         return None
+
+
+def _extract_movabs_xor_key(dll_path: str) -> Optional[bytes]:
+    """从 weixin.dll 特征码后提取 4×movabs 立即数拼接成 32 字节 XOR 材料。
+
+    特征码(sub_1803308D0 前缀)后紧跟 4 个 '48 b8 <imm64>' movabs 指令,
+    立即数即主密钥的 XOR 材料。小版本通常不改此代码段, 大版本需重采。
+    """
+    try:
+        with open(dll_path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return None
+    return _extract_movabs_xor_key_from_data(data)
+
+
+def _extract_modern_cfg_candidates_from_data(data: bytes) -> List[Tuple[bytes, int]]:
+    """从 weixin.dll 映像提取 4.1.13+ 的 (XOR 材料, 密文槽偏移) 候选。
+
+    现代解密函数含多个 movabs 簇，dbKey 密文槽也会随版本漂移
+    （4.2.0.13 实测 0x2B8→0x2F8）。这里按现代多 movabs 簇候选算法还原每个簇：
+
+    1. 在 87 字节特征码后 0x800 内找 4 连
+       ``48 b8 <imm64> / 48 89 44 24 <20|28|30|38>``，拼接 32 字节材料；
+    2. 在簇前 0x300 内找 ``4C 8B B1 <szOff>`` + ``48 83 B9 <capOff>``
+       且 ``capOff == szOff + 8``，反推密文槽 ``szOff - 0x10``；
+    3. 簇后 0x500 内必须出现 XOR 核心循环 ``0f b6 4c 0c 20 30``。
+
+    返回去重后的候选，供调用方用数据库页 1 HMAC 逐个校验。
+    """
+    hit = data.find(MASTER_DLL_PATTERN)
+    if hit < 0:
+        return []
+    out: List[Tuple[bytes, int]] = []
+    seen = set()
+    i = hit
+    end = min(len(data), hit + 0x800)
+    while i + 60 <= end:
+        if data[i:i + 2] != b"\x48\xb8":
+            i += 1
+            continue
+        cursor = i
+        key = bytearray()
+        valid = True
+        for slot in (0x20, 0x28, 0x30, 0x38):
+            tail = bytes((0x48, 0x89, 0x44, 0x24, slot))
+            if (cursor + 15 > len(data)
+                    or data[cursor:cursor + 2] != b"\x48\xb8"
+                    or data[cursor + 10:cursor + 15] != tail):
+                valid = False
+                break
+            key += data[cursor + 2:cursor + 10]
+            cursor += 15
+        if not valid or len(key) != 32:
+            i += 1
+            continue
+        cipher_off = -1
+        begin = max(0, i - 0x300)
+        for j in range(begin, i - 11):
+            if data[j:j + 3] != b"\x4c\x8b\xb1":
+                continue
+            sz_off = struct.unpack_from("<I", data, j + 3)[0]
+            for k in range(j + 7, min(i - 6, j + 21)):
+                if data[k:k + 3] != b"\x48\x83\xb9":
+                    continue
+                cap_off = struct.unpack_from("<I", data, k + 3)[0]
+                if cap_off == sz_off + 8:
+                    cipher_off = sz_off - 0x10
+            if cipher_off >= 0:
+                break
+        if cipher_off >= 0:
+            core_hit = data.find(MASTER_XOR_CORE, cursor)
+            if core_hit >= 0 and core_hit - cursor <= 0x500:
+                item = (bytes(key), cipher_off)
+                if item not in seen:
+                    seen.add(item)
+                    out.append(item)
+        i = cursor
+    return out
+
+
+def _looks_like_hex_text(blob: bytes) -> bool:
+    """32 字节且全部为 ASCII hex 字符 → 该槽存的是图片摘要等文本派生值。"""
+    if len(blob) != 32:
+        return False
+    return all(v in b"0123456789abcdefABCDEF" for v in blob)
 
 
 def _read_remote_string(h, read, addr: int) -> str:
@@ -333,13 +417,25 @@ def _read_remote_bytes(h, read, addr: int) -> Optional[bytes]:
     return data[:size]
 
 
-def extract_master_key_from_cfg(pid: int) -> Optional[Tuple[str, int, str]]:
+def extract_master_key_from_cfg(
+    pid: int,
+    validate: Optional[Callable[[str], bool]] = None,
+) -> Optional[Tuple[str, int, str]]:
     """从 Weixin.exe 进程提取 (主密钥hex, cfgDword, wxId)。
 
-    流程(ReadWeixinKey-rev 同源): 整块读 weixin.dll 映像 → 扫 global_config
-    SSO 地标 → 指针链 cfg → 读 cfg+0x2B8 密文与 cfg+0x40 cfgDword →
-    密文 XOR DLL movabs 材料得主密钥。锚点(CFG_PTR_BACK/CFG_OFFSET/特征码)
-    每版本重采; 提取失败返回 None。
+    流程(同源算法): 整块读 weixin.dll 映像 → 扫 global_config
+    SSO 地标 → 指针链 cfg → 读 cfg+0x40 cfgDword、cfg+0x48 wxId，再逐个
+    尝试候选密文槽 → XOR DLL movabs 材料得主密钥。
+
+    密文槽候选：
+    * 老链：cfg+0x2B8 + 特征码后的 4×movabs 材料（4.1.x / 4.2.0.53 仍有效）；
+    * 现代链：从 DLL 多 movabs 簇反推的 (材料, 槽偏移)，覆盖 0x2B8→0x2F8
+      漂移（4.2.0.13）。XOR 后若为 32 位 ASCII hex 文本，说明该槽已改存
+      图片摘要（imageAesKey 文本），跳过。
+
+    ``validate`` 可选：对候选主密钥做真实校验（如页 1 HMAC 派生），
+    通过的候选优先返回；全部未通过时仍返回首个非文本候选，保持老版本
+    以及「主密钥属于其它账号」场景下的旧行为。提取失败返回 None。
     """
     base, mod_size, dll_path = _find_weixin_module(pid) or (0, 0, "")
     if not base or not dll_path or mod_size <= 0 or mod_size >= 0x40000000:
@@ -351,58 +447,248 @@ def extract_master_key_from_cfg(pid: int) -> Optional[Tuple[str, int, str]]:
         def read(addr: int, n: int):
             buf = ctypes.create_string_buffer(n)
             br = ctypes.c_size_t(0)
-            if _k32.ReadProcessMemory(h, ctypes.c_void_p(addr), buf, n, ctypes.byref(br)) and br.value:
-                return buf.raw[: br.value]
+            if _k32.ReadProcessMemory(h, ctypes.c_void_p(addr), buf, n, ctypes.byref(br)) and br.value == n:
+                return buf.raw[:n]
             return None
 
-        image = read(base, mod_size)
-        if not image or len(image) != mod_size:
+        # 整块读 weixin.dll 映像（大模块分块，避免单次 RPM 失败）。任一分块
+        # 读取失败则保留已读前缀继续扫描，与既有实现行为一致。
+        chunks: List[bytes] = []
+        for off in range(0, mod_size, MODULE_READ_CHUNK):
+            want = min(MODULE_READ_CHUNK, mod_size - off)
+            part = read(base + off, want)
+            if not part:
+                break
+            chunks.append(part)
+        image = b"".join(chunks)
+        if not image:
             return None
-        # 扫 global_config SSO 地标(size==13@+16, cap==15@+24, 内容内联@+0)
-        pos = -1
-        for i in range(len(image) - 8, 0, -8):
-            if struct.unpack_from("<I", image, i)[0] == len(CFG_LANDMARK):
-                cap = struct.unpack_from("<I", image, i + 8)[0]
-                if cap and (cap | 0xF) == 0xF and i - 16 >= 0:
-                    if image[i - 16:i - 16 + len(CFG_LANDMARK)] == CFG_LANDMARK:
-                        pos = i
+        # 4.2.1.11 单例链：全局单例槽 → [singleton+0x068] → cfg（地标链已失效）
+        cfg = 0
+        sg_buf = read(base + CFG_SINGLETON_RVA, 8)
+        if sg_buf:
+            singleton = struct.unpack_from("<Q", sg_buf)[0]
+            if 0x10000 <= singleton < 0x800000000000:
+                cfg_ptr_buf = read(singleton + CFG_SING_OFF, 8)
+                if cfg_ptr_buf:
+                    cand = struct.unpack_from("<Q", cfg_ptr_buf)[0]
+                    if 0x10000 <= cand < 0x800000000000:
+                        cfg = cand
+        # 地标链（4.1.x / 4.2.0.x）：单例链未命中时回退
+        if not cfg:
+            # 扫 global_config SSO 地标(size==13@+16, cap==15@+24, 内容内联@+0)。
+            # bytes.rfind 走 C 层，避免对 200MB 映像做 Python 逐 8 字节循环。
+            pos = -1
+            phase = (len(image) - 8) % 8
+            search_end = len(image)
+            while True:
+                idx = image.rfind(CFG_LANDMARK, 0, search_end)
+                if idx < 0:
+                    break
+                size_off = idx + 16
+                if (size_off % 8 == phase and size_off + 12 <= len(image)
+                        and struct.unpack_from("<I", image, size_off)[0] == len(CFG_LANDMARK)):
+                    cap = struct.unpack_from("<I", image, size_off + 8)[0]
+                    if cap and (cap | 0xF) == 0xF:
+                        pos = size_off
                         break
-        if pos < 0:
-            return None
-        # 指针链: v18 = *(base + pos - CFG_PTR_BACK); cfg = *(v18 + CFG_OFFSET)
-        v18_buf = read(base + pos - CFG_PTR_BACK, 8)
-        if not v18_buf:
-            return None
-        v18 = struct.unpack_from("<Q", v18_buf)[0]
-        cfg_buf = read(v18 + CFG_OFFSET, 8)
-        if not cfg_buf:
-            return None
-        cfg = struct.unpack_from("<Q", cfg_buf)[0]
-        if not (0x10000 <= cfg < 0x800000000000):
+                search_end = idx
+            if pos < 0:
+                return None
+            # 指针链: v18 = *(base + pos - off); cfg = *(v18 + CFG_OFFSET)
+            # 4.1.10.31 用 0x130，4.1.7+/4.2.0.13 用 0x138，按候选自适应。
+            for back in CFG_PTR_BACKS:
+                v18_buf = read(base + pos - back, 8)
+                if not v18_buf:
+                    continue
+                v18 = struct.unpack_from("<Q", v18_buf)[0]
+                if not v18:
+                    continue
+                cfg_buf = read(v18 + CFG_OFFSET, 8)
+                if not cfg_buf:
+                    continue
+                cand = struct.unpack_from("<Q", cfg_buf)[0]
+                if 0x10000 <= cand < 0x800000000000:
+                    cfg = cand
+                    break
+        if not cfg:
             return None
         # cfgDword + wxId
         dw_buf = read(cfg + CFG_DWORD_OFF, 4)
         cfg_dword = struct.unpack_from("<I", dw_buf)[0] if dw_buf else 0
         wxid = _read_remote_string(h, read, cfg + CFG_WXID_OFF)
-        # dbKey 密文
-        cipher = _read_remote_bytes(h, read, cfg + CFG_CIPHER_OFF)
-        if not cipher:
-            return None
-        material = _extract_movabs_xor_key(dll_path)
-        if not material or len(material) != len(cipher):
-            return None
-        master = bytes(a ^ b for a, b in zip(cipher, material))
-        return master.hex(), cfg_dword, wxid
+
+        # 候选密文槽：老链优先（保住 4.1.x），再补现代多簇候选。
+        candidates: List[Tuple[bytes, int]] = []
+        seen = set()
+        try:
+            with open(dll_path, "rb") as f:
+                dll_data = f.read()
+        except OSError:
+            dll_data = b""
+        if dll_data:
+            legacy = _extract_movabs_xor_key_from_data(dll_data)
+            if legacy:
+                candidates.append((legacy, CFG_CIPHER_OFF))
+                seen.add((legacy, CFG_CIPHER_OFF))
+            for material, off in _extract_modern_cfg_candidates_from_data(dll_data):
+                if (material, off) not in seen:
+                    seen.add((material, off))
+                    candidates.append((material, off))
+        else:
+            legacy = _extract_movabs_xor_key(dll_path)
+            if legacy:
+                candidates.append((legacy, CFG_CIPHER_OFF))
+
+        fallback: Optional[str] = None
+        for material, off in candidates:
+            cipher = _read_remote_bytes(h, read, cfg + off)
+            if not cipher or len(cipher) != 32 or len(material) != 32:
+                continue
+            master = bytes(a ^ b for a, b in zip(cipher, material))
+            if _looks_like_hex_text(master):
+                # 图片摘要文本（如 969fc33d...），不是 dbKey 密文
+                continue
+            hex_key = master.hex()
+            if validate is not None:
+                try:
+                    if validate(hex_key):
+                        return hex_key, cfg_dword, wxid
+                except Exception:
+                    pass
+            if fallback is None:
+                fallback = hex_key
+        if fallback is not None:
+            return fallback, cfg_dword, wxid
+        return None
     finally:
         _k32.CloseHandle(h)
 
 
 
 
-def extract_image_key_seed(pid: int) -> Optional[Tuple[int, Optional[str]]]:
-    """被动只读提取图片密钥派生种子 (cfgDword, imageDigestHex32|None)。
+def scan_cfg_dword_by_wxid(pid: int, wxid: str,
+                           validate: Optional[Callable[[int], bool]] = None
+                           ) -> Optional[int]:
+    """扫描内存中用 wxid 结构定位 cfgDword（4.2.1.52 单例链失效时的回退）。
 
-    4.2.0.53 适配（global_config+CFG_PTR_BACK 旧链失效后的新链）::
+    cfg 对象布局：``+0x40`` 是 cfgDword(uint32)，``+0x48`` 是 wxId
+    ``std::string``（8 字节数据指针）。因此对每 8 字节对齐位置检查
+    「uint32 像 cfgDword 且紧随其后的指针指向 wxid 字符串」即可把候选从
+    上千万个 uint32 收缩到数百个，再用 ``validate``（派生 key 试解图片密文）
+    唯一确认。全程 ReadProcessMemory 只读；无注入、无写、无调试器。
+    """
+    if not wxid:
+        return None
+    h = _k32.OpenProcess(0x0010 | 0x0400, False, pid)
+    if not h:
+        return None
+    try:
+        wbytes = wxid.encode("ascii", "replace")
+        wlen = len(wbytes)
+
+        def _read(addr: int, n: int) -> Optional[bytes]:
+            buf = ctypes.create_string_buffer(n)
+            br = ctypes.c_size_t(0)
+            if _k32.ReadProcessMemory(h, ctypes.c_void_p(addr), buf, n,
+                                      ctypes.byref(br)) and br.value == n:
+                return buf.raw[:n]
+            return None
+
+        cands = set()
+        addr = 0
+        while True:
+            mbi = _MBI()
+            if not _k32.VirtualQueryEx(h, ctypes.c_void_p(addr),
+                                      ctypes.byref(mbi), ctypes.sizeof(mbi)):
+                break
+            if (mbi.State == 0x1000 and (mbi.Protect & 0xFF) & 0xE6
+                    and not (mbi.Protect & 0x100)
+                    and 0 < mbi.RegionSize < 0x2000000):
+                buf = _read(mbi.BaseAddress or 0, mbi.RegionSize)
+                if buf:
+                    for off in range(0, len(buf) - 16, 8):
+                        d = struct.unpack_from("<I", buf, off)[0]
+                        if not (100_000_000 <= d < 0x100000000):
+                            continue
+                        ptr = struct.unpack_from("<Q", buf, off + 8)[0]
+                        if not (0x10000 <= ptr < 0x800000000000):
+                            continue
+                        if _read(ptr, wlen) == wbytes:
+                            cands.add(d)
+            addr = (mbi.BaseAddress or 0) + mbi.RegionSize
+        if not cands:
+            return None
+        if validate is None:
+            return None
+        for d in cands:
+            try:
+                if validate(d):
+                    return d
+            except Exception:
+                continue
+        return None
+    finally:
+        _k32.CloseHandle(h)
+
+
+def scan_cfg_dword_by_xor(pid: int, xor_key: int,
+                          validate: Callable[[int], bool]) -> Optional[int]:
+    """全内存 uint32 兜底：cfgDword & 0xFF == 缩略图 XOR 密钥时派生验证。
+
+    不依赖 cfg 对象布局（比 wxid 结构扫描更鲁棒）。xor_key 来自缩略图末尾
+    FF D9 统计，能把候选缩到百万级，再用 ``validate``（派生 key 试解图片密文）
+    唯一确认。只读；无注入、无写、无调试器。
+    """
+    if not (0 <= xor_key <= 0xFF):
+        return None
+    h = _k32.OpenProcess(0x0010 | 0x0400, False, pid)
+    if not h:
+        return None
+    try:
+
+        def _read(addr: int, n: int) -> Optional[bytes]:
+            buf = ctypes.create_string_buffer(n)
+            br = ctypes.c_size_t(0)
+            if _k32.ReadProcessMemory(h, ctypes.c_void_p(addr), buf, n,
+                                      ctypes.byref(br)) and br.value == n:
+                return buf.raw[:n]
+            return None
+
+        cands = set()
+        addr = 0
+        while True:
+            mbi = _MBI()
+            if not _k32.VirtualQueryEx(h, ctypes.c_void_p(addr),
+                                       ctypes.byref(mbi), ctypes.sizeof(mbi)):
+                break
+            if (mbi.State == 0x1000 and (mbi.Protect & 0xFF) & 0xE6
+                    and not (mbi.Protect & 0x100)
+                    and 0 < mbi.RegionSize < 0x2000000):
+                buf = _read(mbi.BaseAddress or 0, mbi.RegionSize)
+                if buf:
+                    n = len(buf) // 4
+                    arr = array.array("I")
+                    arr.frombytes(buf[:n * 4])
+                    for v in arr:
+                        if v >= 1_000_000 and (v & 0xFF) == xor_key:
+                            cands.add(v)
+            addr = (mbi.BaseAddress or 0) + mbi.RegionSize
+        for d in cands:
+            try:
+                if validate(d):
+                    return d
+            except Exception:
+                continue
+        return None
+    finally:
+        _k32.CloseHandle(h)
+
+
+def extract_image_key_seed(pid: int, wxid: Optional[str] = None,
+                           validate: Optional[Callable[[int], bool]] = None
+                           ) -> Optional[Tuple[int, Optional[str]]]:
+    """被动只读提取图片密钥派生种子 (cfgDword, imageDigestHex32|None)。
 
         mgr      = *(weixin.dll + MGR_SINGLETON_RVA)
         account  = *(mgr + 0x68)
@@ -462,11 +748,43 @@ def extract_image_key_seed(pid: int) -> Optional[Tuple[int, Optional[str]]]:
                             if not re.fullmatch(r"[0-9a-f]{32}", digest_hex):
                                 digest_hex = None
 
-        # ── 旧链回退（4.1.x / 4.2.0.11）：global_config 地标 + CFG_PTR_BACK ──
+        # ── 4.2.1.11 单例链：全局单例 → [singleton+0x068] → cfg → 摘要 ──
+        if cfg_dword is None:
+            sg_buf = _read(dll_base + CFG_SINGLETON_RVA, 8)
+            if sg_buf:
+                singleton = struct.unpack_from("<Q", sg_buf)[0]
+                if 0x10000 < singleton < 0x7FFFFFFFFFFF:
+                    cfg_ptr_buf = _read(singleton + CFG_SING_OFF, 8)
+                    if cfg_ptr_buf:
+                        cfg = struct.unpack_from("<Q", cfg_ptr_buf)[0]
+                        if 0x10000 < cfg < 0x7FFFFFFFFFFF:
+                            n_val = _read_q(cfg + 0x40)
+                            if n_val is not None and 0 < n_val < 0xFFFFFFFF:
+                                cfg_dword = n_val
+                            sb = _read(cfg + 0x2B8, 48)
+                            if sb:
+                                sptr = struct.unpack_from("<Q", sb, 0)[0]
+                                slen = struct.unpack_from("<Q", sb, 16)[0]
+                                if sptr and 0 < slen <= 256:
+                                    masked = _read(sptr, min(slen, 64))
+                                    xor_mat = _extract_movabs_xor_key(dll_path)
+                                    if masked and xor_mat:
+                                        digest_hex = bytes(
+                                            b ^ xor_mat[i % 32]
+                                            for i, b in enumerate(masked)
+                                        ).decode("ascii", errors="replace")
+                                        if not re.fullmatch(r"[0-9a-f]{32}", digest_hex):
+                                            digest_hex = None
+
+        # ── 旧链回退（4.1.x / 4.2.0.11）：global_config 地标 + 自适应 CFG_PTR_BACKS ──
         if cfg_dword is None:
             auto = extract_master_key_from_cfg(pid)
             if auto:
                 cfg_dword = auto[1]
+
+        # ── 4.2.1.52 回退：wxid 结构定位 cfgDword（单例/地标链全部失效时）──
+        if cfg_dword is None and wxid and validate is not None:
+            cfg_dword = scan_cfg_dword_by_wxid(pid, wxid, validate)
 
         if cfg_dword is None:
             return None
@@ -563,7 +881,7 @@ def _get_zstd_module():
     """
     global _ZSTD_MODULE
     if _ZSTD_MODULE is not None:
-        return _ZSTD_MODULE
+        return None if _ZSTD_MODULE is False else _ZSTD_MODULE
     for mod_name in ("zstandard", "zstd"):
         try:
             _ZSTD_MODULE = __import__(mod_name)
@@ -965,15 +1283,38 @@ class WeChatDB:
                 keys[rel] = derived
         return keys
 
+    def _master_key_works(self, master_hex: str) -> bool:
+        """候选主密钥校验：任一库页 1 HMAC 通过即属于当前登录账号。"""
+        try:
+            master = bytes.fromhex(master_hex)
+        except (TypeError, ValueError):
+            return False
+        if len(master) != 32:
+            return False
+        for _rel, path, _ in self._db_files:
+            try:
+                with open(path, "rb") as f:
+                    page1 = f.read(PAGE_SZ)
+            except OSError:
+                continue
+            if len(page1) < PAGE_SZ:
+                continue
+            derived = _pbkdf2(master, page1[:16], self.KDF_ITER)
+            if _verify_enc_key(derived, page1):
+                return True
+        return False
+
     def extract_master_key(self) -> Optional[Tuple[str, int, str]]:
         """从 Weixin.exe 进程 cfg 自动提取 (主密钥hex, cfgDword, wxId)。
 
-        遍历微信进程调 extract_master_key_from_cfg; 主密钥可离线派生全部库。
+        遍历微信进程调 extract_master_key_from_cfg，并用当前账号的库页 1
+        校验候选密文槽（4.2.0.13 起 +0x2B8 改存图片摘要，真正密文槽
+        漂移到 +0x2F8，多候选必须靠密码学校验区分）。
         微信未运行或锚点漂移(版本变更)时返回 None, 由调用方回退。
         """
         pids = self._find_weixin_pids()
         for pid in pids:
-            got = extract_master_key_from_cfg(pid)
+            got = extract_master_key_from_cfg(pid, validate=self._master_key_works)
             if got:
                 return got
         return None
@@ -1575,7 +1916,7 @@ class WeChatDB:
                 if wal_path and wal_size > self.WAL_HEADER_SZ:
                     merged = tmp + ".wal"
                     ok_wal = False
-                    for attempt in (1, 3):
+                    for attempt in range(1, 4):
                         try:
                             shutil.copyfile(best, merged)
                             got = self._merge_wal(merged, wal_path, key, 0)
@@ -1647,7 +1988,20 @@ class WeChatDB:
                 wal_salt = wal_hdr[16:24]
                 wal_size = os.path.getsize(wal_path)
                 n = (wal_size - self.WAL_HEADER_SZ) // self.WAL_FRAME_SZ
+                # 第一遍只找最后一个「salt 匹配且带提交标记」的帧：帧头 [4:8]
+                # 非 0 表示它结束了一个事务。之后的帧属于未提交事务，合进去会用
+                # 半截页覆盖主库；quick_check 虽能事后发现，但会白白全量重建。
+                # 一个提交帧都找不到时保留旧的「全合并」行为，兼容异常 WAL。
+                last_commit = -1
                 for i in range(from_frame, n):
+                    wal.seek(self.WAL_HEADER_SZ + i * self.WAL_FRAME_SZ)
+                    hdr = wal.read(24)
+                    if len(hdr) < 24:
+                        break
+                    if hdr[8:16] == wal_salt and struct.unpack(">I", hdr[4:8])[0]:
+                        last_commit = i
+                merge_end = last_commit + 1 if last_commit >= 0 else n
+                for i in range(from_frame, merge_end):
                     wal.seek(self.WAL_HEADER_SZ + i * self.WAL_FRAME_SZ)
                     hdr = wal.read(24)
                     page = wal.read(PAGE_SZ)
@@ -3245,10 +3599,22 @@ class Listener:
         """
         self._all_callback = callback
         self._discover_new = discover
+        # 运行中 discover 到新会话时的水位基线：取当前所有会话最新 sort_seq 的
+        # 最大值。设为 0 会让刚上浮的 500 名之外老会话重放全部历史；用全局基线
+        # 则新会话此后第一条新消息（sort_seq 必然更大）仍会触发回调。
+        baseline = 0
         for s in self.db.get_sessions(limit=500):
-            self._add_global(s["username"])
+            try:
+                msgs = self.db.get_messages(s["username"], limit=1)
+                if msgs:
+                    baseline = max(baseline, int(msgs[0]["sort_seq"]))
+            except Exception:
+                pass
+        self._discover_baseline = baseline
+        for s in self.db.get_sessions(limit=500):
+            self._add_global(s["username"], use_baseline=False)
 
-    def _add_global(self, user: str) -> None:
+    def _add_global(self, user: str, use_baseline: bool = True) -> None:
         """把全局回调挂到某个会话上。
 
         注意**不能**因为「这个会话已经有回调」就跳过：``add_listener`` 是往列表
@@ -3263,7 +3629,14 @@ class Listener:
         existing = self._callbacks.get(user)
         if existing is not None and cb in existing:
             return
-        self.add_listener(user, cb)
+        baseline = getattr(self, '_discover_baseline', None) if use_baseline else None
+        if not getattr(self, '_discover_new', False) or baseline is None:
+            self.add_listener(user, cb)
+            return
+        self._callbacks.setdefault(user, []).append(cb)
+        # 已有更高水位（单独监听推进过或持久化加载）时不能回退到全局基线，
+        # 否则那条会话的历史消息会被重放一遍。
+        self._watermark[user] = max(self._watermark.get(user, 0), baseline)
 
     @property
     def watermark(self) -> Dict[str, int]:

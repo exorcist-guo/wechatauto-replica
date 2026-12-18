@@ -66,15 +66,103 @@ FORWARD_TYPE = (19 << 32) | 49
 
 
 def _jpeg_like(pt: bytes) -> bool:
+    # JPEG: SOI 之后必须是合法段标记。只查前 3 字节会让原始字节滑窗
+    # 命中大量假阳性（ff d8 ff + 随机字节）。真 key 解出的是 JFIF/Exif。
+    if pt[:3] == b"\xff\xd8\xff":
+        if pt[3] == 0xE0 and pt[5:10] == b"JFIF\x00":
+            return True
+        if pt[3] == 0xE1 and pt[5:10] == b"Exif\x00\x00":
+            return True
+        # 其余合法段标记，配合后续 00 长度高字节再收一层
+        if pt[3] in (0xE0, 0xE1, 0xE2, 0xDB, 0xC0, 0xC2, 0xDA, 0xEE) and pt[4] == 0:
+            return True
+        return False
     return (
-        (pt[:3] == b"\xff\xd8\xff")
-        or pt[:4] in (b"\x89PNG", b"GIF8", b"RIFF")
+        pt[:4] in (b"\x89PNG", b"GIF8", b"RIFF")
         or pt[:4] == b"wxgf"  # 微信动画表情容器
     )
 
 
 def aligned_aes_block_size(aes_size: int) -> int:
     return aes_size + (16 - aes_size % 16) if aes_size % 16 else aes_size + 16
+
+
+def _aes_key_bytes(key: str) -> bytes:
+    """密钥字符串还原成 16 字节。raw key 用 latin-1 存，不能走 UTF-8。"""
+    data = key.encode("latin-1")
+    return data[:16] if len(data) >= 16 else data.ljust(16, b"\x00")
+
+
+def _clean_account_id(name: str) -> str:
+    """账号目录名去掉 ``_xxxx`` 后缀（如 wxid_abc_236a → wxid_abc）。"""
+    if "_" in name:
+        base, suffix = name.rsplit("_", 1)
+        if (len(base) >= 8 and len(suffix) >= 4
+                and all(c in "0123456789abcdefABCDEF" for c in suffix)):
+            return base
+    return name
+
+
+def _kvcomm_codes(db) -> List[int]:
+    """从 kvcomm 的 ``key_<code>_*.statistic`` 文件名读取候选 cfgDword（纯文件）。
+
+    微信会在 ``%APPDATA%/Tencent/xwechat/net*/kvcomm`` 或账号目录附近写入这些
+    统计文件；文件名里第一段数字即 cfgDword（4.2.1.52 实测与图片密钥派生一致）。
+    按修改时间倒序返回去重后的整数候选，供上层逐个派生并用真实图片密文验证。
+    """
+    dirs = []
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        base = os.path.join(appdata, "Tencent", "xwechat")
+        if os.path.isdir(base):
+            try:
+                for entry in os.scandir(base):
+                    if not entry.is_dir():
+                        continue
+                    for rel in ("kvcomm", os.path.join("net", "kvcomm"),
+                                os.path.join("ilink", "kvcomm")):
+                        p = os.path.join(entry.path, rel)
+                        if os.path.isdir(p):
+                            dirs.append(p)
+            except OSError:
+                pass
+            direct = os.path.join(base, "kvcomm")
+            if os.path.isdir(direct):
+                dirs.append(direct)
+    for anchor in (getattr(db, "db_dir", None), getattr(db, "account_dir", None)):
+        if not anchor:
+            continue
+        parent = os.path.dirname(os.path.abspath(anchor))
+        for rel in ("kvcomm", os.path.join("net", "kvcomm"),
+                    os.path.join("ilink", "kvcomm")):
+            p = os.path.join(parent, rel)
+            if os.path.isdir(p):
+                dirs.append(p)
+    entries = []
+    seen = set()
+    for d in dict.fromkeys(dirs):
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for fn in names:
+            if not (fn.startswith("key_") and fn.endswith(".statistic")):
+                continue
+            rest = fn[len("key_"):]
+            code_txt = rest.split("_", 1)[0]
+            if not code_txt.isdigit():
+                continue
+            code = int(code_txt)
+            if code in seen:
+                continue
+            seen.add(code)
+            try:
+                mtime = os.path.getmtime(os.path.join(d, fn))
+            except OSError:
+                mtime = 0
+            entries.append((mtime, code))
+    entries.sort(reverse=True)
+    return [code for _, code in entries]
 
 
 # Sns 缓存容器会在图片结束标记之后再追加一段页脚（实测 24 字节）。只按
@@ -163,10 +251,68 @@ class MediaDownloader:
             if self._validate_key(aes_key, probe):
                 return aes_key, (xor_key or 0)
         if not cfg_dword:
+            cfg_dword = self._scan_cfg_dword(probe)
+            if cfg_dword:
+                # 命中后缓存，避免同一 MediaDownloader 内每张图重复扫描内存
+                self._cfg_dword = cfg_dword
+                try:
+                    if getattr(self.db, "cfg_dword", None) is None:
+                        self.db.cfg_dword = cfg_dword
+                except Exception:
+                    pass
+        if not cfg_dword:
             return None
         aes_key, xor_key = self.derive_image_keys(cfg_dword, self.db.wxid)
         if self._validate_key(aes_key, probe):
             return aes_key, xor_key
+        return None
+
+    def _scan_cfg_dword(self, probe: Optional[bytes] = None) -> Optional[int]:
+        """4.2.1.52 单例/地标链失效时，按 wxid 结构定位 cfgDword 并派生验证。
+
+        候选须能派生出解密 probe 的 key 才算命中；只读不写。
+        """
+        if probe is None:
+            probe = self._probe_ct()
+        if not probe:
+            return None
+        wxid = getattr(self.db, "wxid", None)
+        if not wxid:
+            return None
+
+        def validate(n: int) -> bool:
+            aes_key, _ = self.derive_image_keys(n, wxid)
+            return self._validate_key(aes_key, probe)
+
+        # 0) kvcomm 离线候选：key_<code>_*.statistic 文件名即 cfgDword，纯文件毫秒级。
+        #    不需要微信进程在运行，也不需要扫内存。
+        for code in _kvcomm_codes(self.db):
+            try:
+                if validate(code):
+                    return code
+            except Exception:
+                continue
+
+        find_pids = getattr(self.db, "_find_weixin_pids", None)
+        if not callable(find_pids):
+            return None
+        pids = find_pids()
+        if not pids:
+            return None
+        from . import db as _dbmod
+
+        for pid in pids:
+            found = _dbmod.scan_cfg_dword_by_wxid(pid, wxid, validate)
+            if found:
+                return found
+        # 结构布局不成立时的兜底：缩略图统计出 XOR 密钥(=cfgDword&0xFF)，
+        # 用它在全内存 uint32 里筛候选再派生验证（不依赖脆弱的对象布局）。
+        xor_key = self._get_xor_key(self._collect_templates())
+        if xor_key is not None:
+            for pid in pids:
+                found = _dbmod.scan_cfg_dword_by_xor(pid, xor_key, validate)
+                if found:
+                    return found
         return None
 
     # ------------------------------------------------------------------
@@ -201,7 +347,7 @@ class MediaDownloader:
             return False
         try:
             from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-            dec = Cipher(algorithms.AES(aes_key.encode()), modes.ECB()).decryptor()
+            dec = Cipher(algorithms.AES(_aes_key_bytes(aes_key)), modes.ECB()).decryptor()
             return _jpeg_like(dec.update(probe) + dec.finalize())
         except Exception:
             return False
@@ -213,20 +359,34 @@ class MediaDownloader:
         try:
             with open(self._key_store(), "r", encoding="utf-8") as f:
                 saved = json.load(f)
-            key = saved.get(self.db.account)
+            entry = saved.get(self.db.account)
         except (OSError, ValueError, json.JSONDecodeError):
             return None
+        key = entry
+        if isinstance(entry, dict):
+            key = entry.get("key")
+            xor = entry.get("xor")
+            if isinstance(xor, int) and self._xor_key is None:
+                self._xor_key = xor
         if key and self._validate_key(key, probe):
             return key
         return None
 
-    def _persist_key(self, aes_key: str) -> None:
+    def _persist_key(self, aes_key: str,
+                     xor_key: Optional[int] = None) -> None:
         try:
             with open(self._key_store(), "r", encoding="utf-8") as f:
                 saved = json.load(f)
         except (OSError, ValueError, json.JSONDecodeError):
             saved = {}
-        saved[self.db.account] = aes_key
+        old = saved.get(self.db.account)
+        if xor_key is None and isinstance(old, dict) and old.get("key") == aes_key:
+            return
+        if xor_key is None:
+            # 旧格式（纯字符串）：保留，回读时再按需推 XOR
+            saved[self.db.account] = aes_key
+        else:
+            saved[self.db.account] = {"key": aes_key, "xor": int(xor_key)}
         try:
             os.makedirs(os.path.dirname(self._key_store()), exist_ok=True)
             with open(self._key_store(), "w", encoding="utf-8") as f:
@@ -299,13 +459,17 @@ class MediaDownloader:
         """
         if self._xor_key is not None:
             return self._xor_key
+        cfg_dword = self._cfg_dword or getattr(self.db, "cfg_dword", None)
+        if cfg_dword:
+            self._xor_key = cfg_dword & 0xFF
+            return self._xor_key
+        # 缩略图尾部统计：纯文件读取，不必为拿 xor 触发内存扫描
+        stat = self._get_xor_key(self._collect_templates())
+        if stat is not None:
+            self._xor_key = stat
+            return self._xor_key
         derived = self._derive_cfg_key(probe)
-        if derived:
-            self._xor_key = derived[1]
-        else:
-            self._xor_key = self._get_xor_key(self._collect_templates())
-        if self._xor_key is None:
-            self._xor_key = 0x88
+        self._xor_key = derived[1] if derived else 0x88
         return self._xor_key
 
     def _scan_aes_key(self, monitor: bool = False,
@@ -356,13 +520,19 @@ class MediaDownloader:
             except Exception as exc:
                 wxlog.debug(f'图片密钥试解失败：{exc!r}')
                 return False
-            return out[:3] == b"\xff\xd8\xff" or _jpeg_like(out)
+            return _jpeg_like(out)
 
         def _candidates(buf: bytes):
             for m in ASCII32_RE.finditer(buf):
                 yield m.group(1)[:16].encode() if isinstance(m.group(1), str) else m.group(1)[:16]
             for m in U16_RE.finditer(buf):
                 yield bytes(b for i, b in enumerate(m.group()) if i % 2 == 0)[:16]
+
+        def _raw_candidates(buf: bytes):
+            # 4.2.1.52: key 常驻内存但是原始 16 字节, 不是 ASCII/UTF-16 文本,
+            # 上面的文本正则整段漏掉。逐字节滑窗由 AES 探针定真伪, 命中率 1/2^128。
+            for i in range(len(buf) - 15):
+                yield buf[i:i + 16]
 
         def _scan_once() -> Optional[str]:
             # 保持微信进程原顺序扫描(主进程靠前, 命中率高)
@@ -392,6 +562,13 @@ class MediaDownloader:
                                         return None
                                     if _try_key(key):
                                         return key.decode("ascii", "replace")
+                                for key in _raw_candidates(buf):
+                                    if time.monotonic() >= deadline:
+                                        return None
+                                    if _try_key(key):
+                                        # 16 字节原样返回（latin-1 可逆），不是 hex：
+                                        # _validate_key/decrypt_image 都按 16 字节编码密钥。
+                                        return key.decode("latin-1")
                         addr = (mbi.BaseAddress or 0) + mbi.RegionSize
                 finally:
                     k32.CloseHandle(h)
@@ -433,25 +610,29 @@ class MediaDownloader:
         # 1) XOR: 模板文件尾众数统计
         xor_key = self._get_xor_key(templates)
         if xor_key is None:
-            dat = self._dbg_last_dat()
-            xor_key = self._derive_xor_key(dat) if dat else 0x88
-        # 2) AES: cfgDword 派生优先
-        derived = self._derive_cfg_key()
-        if derived:
-            self._xor_key = xor_key = derived[1]
-            self._img_key = (derived[0], derived[1])
-            return self._img_key
+            xor_key = 0x88
+        # 2) AES: 显式注入 → 本地缓存 → kvcomm/cfgDword 派生 → 内存扫描
+        #    本地缓存排在最前：命中后无需任何内存扫描/派生（毫秒级）。
         aes_key = None
         if self._image_key and self._validate_key(self._image_key):
             aes_key = self._image_key
         if not aes_key:
             aes_key = self._load_persisted_key()
         if not aes_key:
+            derived = self._derive_cfg_key(probe)
+            if derived:
+                self._xor_key = xor_key = derived[1]
+                self._img_key = (derived[0], derived[1])
+                self._persist_key(derived[0], derived[1])
+                return self._img_key
+        if not aes_key:
             aes_key = self._scan_aes_key(monitor=True)
             if aes_key:
-                self._persist_key(aes_key)
+                self._persist_key(aes_key, xor_key)
         if not aes_key:
             return None
+        if self._xor_key is not None:
+            xor_key = self._xor_key
         self._img_key = (aes_key, xor_key)
         return self._img_key
 
@@ -482,16 +663,17 @@ class MediaDownloader:
         raise ValueError("无法识别的图片加密格式: %s" % dat_path)
 
     def _resolve_aes_key(self, probe: Optional[bytes] = None) -> Optional[str]:
-        """统一密钥解析：显式注入 → cfgDword派生 → 本地缓存 → 内存扫描"""
+        """统一密钥解析：显式注入 → 本地缓存 → cfgDword派生 → 内存扫描"""
         if self._image_key and self._validate_key(self._image_key, probe):
             return self._image_key
-        # 尝试cfgDword派生
-        derived = self._derive_cfg_key(probe)
-        if derived:
-            return derived[0]
+        # 本地缓存优先：命中即返回，避免每次调用都触发 kvcomm/内存派生
         cached = self._load_persisted_key(probe)
         if cached:
             return cached
+        derived = self._derive_cfg_key(probe)
+        if derived:
+            self._persist_key(derived[0], derived[1])
+            return derived[0]
         key = self._scan_aes_key(monitor=True, probe=probe)
         if key:
             self._persist_key(key)
@@ -506,8 +688,7 @@ class MediaDownloader:
         # 始终验证本次目标；不覆盖共享探针，避免连续或并发解图相互误导。
         probe = data[15:31]
         aes_size, xor_size = struct.unpack_from("<LL", data, 6)
-        if xor_key is None:
-            xor_key = self._install_xor_key(probe)
+        # 先解析 AES 密钥：缓存命中时会顺手带出 XOR 密钥，避免再触发扫描/派生
         if aes_key is None:
             aes_key = self._resolve_aes_key(probe)
             if not aes_key:
@@ -516,13 +697,15 @@ class MediaDownloader:
                     "打开（点击查看大图）任意一张图片，再重试 detect_image_key()；"
                     "或通过 MediaDownloader(image_key='...') 手动传入密钥。"
                 )
+        if xor_key is None:
+            xor_key = self._install_xor_key(probe)
         aes_blk = aligned_aes_block_size(aes_size)
         off = 15
         aes_data = data[off: off + aes_blk]
         off += aes_blk
         raw_data = data[off: len(data) - xor_size]
         xor_data = data[len(data) - xor_size:]
-        dec = Cipher(algorithms.AES(aes_key.encode()), modes.ECB()).decryptor()
+        dec = Cipher(algorithms.AES(_aes_key_bytes(aes_key)), modes.ECB()).decryptor()
         pt = dec.update(aes_data) + dec.finalize()
         pad = pt[-1] if pt else 0
         if 1 <= pad <= 16 and all(b == pad for b in pt[-pad:]):
@@ -2085,17 +2268,27 @@ class MediaDownloader:
         if not rows:
             return []
         known, idx = self._voice_index(user)
+        own = ((getattr(self.db, 'get_self_info', lambda: {})() or {})
+               .get('username', ''))
         out = []
         for r in rows:
             svr = str(r.get("server_id") or "")
             ds = r.get("download_status")
             size = idx.get(svr, 0)
             reason = self._voice_reason(svr, size, ds, known)
+            if isinstance(r.get("self_sent"), bool):
+                is_self = r["self_sent"]       # 调用方已给出判据，别再拿 username 比
+            else:
+                sender = r.get("sender_username")
+                if sender is None and getattr(self.db, 'sender_username', None):
+                    sender = self.db.sender_username(
+                        r.get("shard", ''), r.get("real_sender_id"))
+                is_self = sender == own
             out.append({
                 "local_id": r.get("local_id"),
                 "server_id": r.get("server_id"),
                 "create_time": r.get("create_time"),
-                "self_sent": r.get("real_sender_id") == 2,
+                "self_sent": bool(is_self),
                 "download_status": ds,
                 "available": reason == "ok",
                 "bytes": size,
@@ -2116,14 +2309,24 @@ class MediaDownloader:
                     "download_status": None, "server_id": None,
                     "self_sent": False, "create_time": None}
         known, idx = self._voice_index(user)
+        own = ((getattr(self.db, 'get_self_info', lambda: {})() or {})
+               .get('username', ''))
         r = rows[0]
         svr = str(r.get("server_id") or "")
         size = idx.get(svr, 0)
         ds = r.get("download_status")
         reason = self._voice_reason(svr, size, ds, known)
+        if isinstance(r.get("self_sent"), bool):
+            is_self = r["self_sent"]
+        else:
+            sender = r.get("sender_username")
+            if sender is None and getattr(self.db, 'sender_username', None):
+                sender = self.db.sender_username(
+                    r.get("shard", ''), r.get("real_sender_id"))
+            is_self = sender == own
         return {"local_id": r.get("local_id"), "server_id": r.get("server_id"),
                 "create_time": r.get("create_time"),
-                "self_sent": r.get("real_sender_id") == 2,
+                "self_sent": bool(is_self),
                 "download_status": ds, "available": reason == "ok",
                 "bytes": size, "reason": reason}
 
